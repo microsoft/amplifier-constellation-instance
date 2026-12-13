@@ -78,9 +78,12 @@ pub fn validate(connections: &[Connection]) -> Result<()> {
                     "accept",
                     "upgrade",
                     "mcp-session-id",
-                    "mcp-protocol-version"
+                    "mcp-protocol-version",
+                    "mcp-method",
+                    "mcp-name",
                 ]
                 .contains(&name.as_str())
+                    && !name.as_str().starts_with("mcp-param-")
                     && header.len() <= 128,
                 "Transport headers are managed by the MCP client"
             );

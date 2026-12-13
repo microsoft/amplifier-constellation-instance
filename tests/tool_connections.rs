@@ -409,10 +409,27 @@ fn endpoint_and_header_validation_is_bounded() {
         c.url = url.into();
         assert!(tool_connections::validate(&[c]).is_err());
     }
-    for header in ["Host", "Content-Length", "MCP-Session-ID", "bad\r\nheader"] {
+    for header in [
+        "Host",
+        "Content-Length",
+        "MCP-Session-ID",
+        "MCP-Protocol-Version",
+        "Mcp-Method",
+        "mcp-method",
+        "Mcp-Name",
+        "mcp-name",
+        "Mcp-Param-Foo",
+        "mcp-param-tenant",
+        "MCP-PARAM-REGION",
+        "mcp-param-",
+        "bad\r\nheader",
+    ] {
         let mut c = valid.clone();
         c.header_secrets = BTreeMap::from([(header.into(), "secret".into())]);
-        assert!(tool_connections::validate(&[c]).is_err());
+        assert!(
+            tool_connections::validate(&[c]).is_err(),
+            "expected header {header:?} to be rejected"
+        );
     }
     let mut duplicate = valid.clone();
     duplicate
