@@ -2255,3 +2255,369 @@ async fn exact_reader_adopts_original_group_via_its_grant_without_owner_scope() 
     assert!(game.request(12, "session/load", params).await.0["error"].is_null());
     game.close().await;
 }
+
+#[tokio::test]
+async fn mcp_2026_07_28_stateless_discover_routing_headers_and_legacy_compatibility() {
+    use base64::Engine as _;
+
+    let f = Fixture::new().await;
+    f.state
+        .connections
+        .lock()
+        .unwrap()
+        .insert("mcp-2026-fixture".into(), json!({"id": "mcp-2026-fixture"}));
+    let headers = f.headers(true);
+    let mut params = f.params(None);
+    let _prepared = context::prepare(
+        &f.state,
+        "mcp-2026-fixture",
+        true,
+        Some(&headers),
+        &mut params,
+        true,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let mcp = params["mcpServers"].as_array().unwrap().last().unwrap();
+    let endpoint = mcp["url"].as_str().unwrap();
+    let authorization = mcp["headers"][0]["value"].as_str().unwrap();
+    let client = reqwest::Client::new();
+
+    let meta_2026 = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": {"name": "test-client", "version": "1"},
+        "io.modelcontextprotocol/clientCapabilities": {}
+    });
+
+    // 1. Stateless 2026-07-28 server/discover (no initialize).
+    let discover: Value = client
+        .post(endpoint)
+        .header("authorization", authorization)
+        .header("mcp-protocol-version", "2026-07-28")
+        .header("mcp-method", "server/discover")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "server/discover",
+            "params": {"_meta": meta_2026}
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let disc_result = &discover["result"];
+    assert_eq!(disc_result["resultType"], "complete");
+    assert_eq!(
+        disc_result["supportedVersions"],
+        json!(["2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"])
+    );
+    assert_eq!(
+        disc_result["capabilities"],
+        json!({"tools": {"listChanged": false}})
+    );
+    assert!(
+        disc_result["instructions"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert_eq!(disc_result["ttlMs"], 60_000);
+    assert_eq!(disc_result["cacheScope"], "private");
+    assert_eq!(
+        disc_result["_meta"]["io.modelcontextprotocol/serverInfo"],
+        json!({"name": "agent-continuity", "version": "1"})
+    );
+
+    // 2. Stateless 2026-07-28 tools/list via header.
+    let list_modern: Value = client
+        .post(endpoint)
+        .header("authorization", authorization)
+        .header("mcp-protocol-version", "2026-07-28")
+        .header("mcp-method", "tools/list")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": {"_meta": meta_2026}
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list_modern["result"]["resultType"], "complete");
+    assert_eq!(list_modern["result"]["ttlMs"], 60_000);
+    assert_eq!(list_modern["result"]["cacheScope"], "private");
+    assert!(
+        list_modern["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "context_list")
+    );
+
+    // 3. Stateless 2026-07-28 tools/call with plain Mcp-Name and base64 sentinel Mcp-Name.
+    let call_plain: Value = client
+        .post(endpoint)
+        .header("authorization", authorization)
+        .header("mcp-protocol-version", "2026-07-28")
+        .header("mcp-method", "tools/call")
+        .header("mcp-name", "context_list")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "context_list", "arguments": {}, "_meta": meta_2026}
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(call_plain["result"]["resultType"], "complete");
+    assert_eq!(call_plain["result"]["isError"], false);
+    assert!(call_plain["result"]["structuredContent"]["items"].is_array());
+
+    let encoded_name = format!(
+        "=?base64?{}?=",
+        base64::engine::general_purpose::STANDARD.encode("context_list")
+    );
+    let call_b64: Value = client
+        .post(endpoint)
+        .header("authorization", authorization)
+        .header("mcp-protocol-version", "2026-07-28")
+        .header("mcp-method", "tools/call")
+        .header("mcp-name", encoded_name)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {"name": "context_list", "arguments": {}, "_meta": meta_2026}
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(call_b64["result"]["resultType"], "complete");
+    assert_eq!(call_b64["result"]["isError"], false);
+
+    // 4. Modern detection via params._meta without MCP-Protocol-Version header (including tool error).
+    let list_meta_only: Value = client
+        .post(endpoint)
+        .header("authorization", authorization)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/list",
+            "params": {"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}}
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list_meta_only["result"]["resultType"], "complete");
+    assert_eq!(list_meta_only["result"]["ttlMs"], 60_000);
+    assert_eq!(list_meta_only["result"]["cacheScope"], "private");
+
+    let call_err_modern: Value = client
+        .post(endpoint)
+        .header("authorization", authorization)
+        .header("mcp-protocol-version", "2026-07-28")
+        .header("mcp-method", "tools/call")
+        .header("mcp-name", "nonexistent_tool")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {"name": "nonexistent_tool", "arguments": {}, "_meta": meta_2026}
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(call_err_modern["result"]["resultType"], "complete");
+    assert_eq!(call_err_modern["result"]["isError"], true);
+
+    // 5. Header mismatch rejections -> JSON-RPC -32020.
+    // Mcp-Method mismatch
+    let bad_method: Value = client
+        .post(endpoint)
+        .header("authorization", authorization)
+        .header("mcp-protocol-version", "2026-07-28")
+        .header("mcp-method", "tools/call")
+        .json(&json!({"jsonrpc": "2.0", "id": 10, "method": "tools/list", "params": {}}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bad_method["error"]["code"], -32020);
+
+    // Mcp-Name plain mismatch
+    let bad_name: Value = client
+        .post(endpoint)
+        .header("authorization", authorization)
+        .header("mcp-protocol-version", "2026-07-28")
+        .header("mcp-method", "tools/call")
+        .header("mcp-name", "context_read")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {"name": "context_list", "arguments": {}}
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bad_name["error"]["code"], -32020);
+
+    // Mcp-Name malformed base64 sentinel
+    let bad_b64: Value = client
+        .post(endpoint)
+        .header("authorization", authorization)
+        .header("mcp-protocol-version", "2026-07-28")
+        .header("mcp-method", "tools/call")
+        .header("mcp-name", "=?base64?not_valid!!!?=")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {"name": "context_list", "arguments": {}}
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bad_b64["error"]["code"], -32020);
+
+    // MCP-Protocol-Version header vs params._meta protocolVersion mismatch
+    let bad_version_pair: Value = client
+        .post(endpoint)
+        .header("authorization", authorization)
+        .header("mcp-protocol-version", "2026-07-28")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/list",
+            "params": {"_meta": {"io.modelcontextprotocol/protocolVersion": "2025-11-25"}}
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bad_version_pair["error"]["code"], -32020);
+
+    let bad_version_reverse: Value = client
+        .post(endpoint)
+        .header("authorization", authorization)
+        .header("mcp-protocol-version", "2025-11-25")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "tools/list",
+            "params": {"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}}
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bad_version_reverse["error"]["code"], -32020);
+
+    // 6. Legacy 2025-06-18 / 2025-11-25 handshake stays 100% clean without 2026-07-28 fields.
+    for legacy_version in ["2025-03-26", "2025-06-18", "2025-11-25"] {
+        let init: Value = client
+            .post(endpoint)
+            .header("authorization", authorization)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 20,
+                "method": "initialize",
+                "params": {"protocolVersion": legacy_version, "capabilities": {}, "clientInfo": {"name": "legacy", "version": "1"}}
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(init["result"]["protocolVersion"], legacy_version);
+        assert!(init["result"].get("resultType").is_none());
+        assert!(init["result"].get("ttlMs").is_none());
+        assert!(init["result"].get("cacheScope").is_none());
+        assert!(init["result"].get("supportedVersions").is_none());
+
+        let legacy_list: Value = client
+            .post(endpoint)
+            .header("authorization", authorization)
+            .header("mcp-protocol-version", legacy_version)
+            .json(&json!({"jsonrpc": "2.0", "id": 21, "method": "tools/list", "params": {}}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(legacy_list["result"]["tools"].is_array());
+        assert!(legacy_list["result"].get("resultType").is_none());
+        assert!(legacy_list["result"].get("ttlMs").is_none());
+        assert!(legacy_list["result"].get("cacheScope").is_none());
+
+        let legacy_call: Value = client
+            .post(endpoint)
+            .header("authorization", authorization)
+            .header("mcp-protocol-version", legacy_version)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 22,
+                "method": "tools/call",
+                "params": {"name": "context_list", "arguments": {}}
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(legacy_call["result"]["isError"], false);
+        assert!(legacy_call["result"].get("resultType").is_none());
+
+        let legacy_err: Value = client
+            .post(endpoint)
+            .header("authorization", authorization)
+            .header("mcp-protocol-version", legacy_version)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 23,
+                "method": "tools/call",
+                "params": {"name": "unknown_tool", "arguments": {}}
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(legacy_err["result"]["isError"], true);
+        assert!(legacy_err["result"].get("resultType").is_none());
+    }
+}

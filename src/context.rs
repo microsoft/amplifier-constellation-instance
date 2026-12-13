@@ -12,6 +12,7 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
@@ -20,6 +21,15 @@ pub const META: &str = "io.github.bkrabach.conversation";
 const SERVER_NAME: &str = "agent-continuity";
 const MAX_RESPONSE: usize = 256 * 1024;
 const LEASE_MS: i64 = 8 * 60 * 60 * 1000;
+const LEGACY_PROTOCOL_VERSIONS: [&str; 3] = ["2025-03-26", "2025-06-18", "2025-11-25"];
+const MODERN_PROTOCOL_VERSION: &str = "2026-07-28";
+const SUPPORTED_PROTOCOL_VERSIONS: [&str; 4] =
+    ["2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"];
+const META_PROTOCOL_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
+const META_SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
+const HEADER_MISMATCH_CODE: i64 = -32020;
+const CACHE_TTL_MS: u64 = 60_000;
+const INSTRUCTIONS: &str = "You are one persistent individual across experiences. Working sessions keep conversations focused; use these scoped tools to retrieve relevant context instead of asking people to repeat accessible conversations. Reading another conversation does not authorize posting there.";
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -763,6 +773,39 @@ async fn call_tool(state: &AppState, hash: &str, lease: &Lease, body: &Value) ->
         _ => Err(anyhow!("Unknown continuity tool")),
     }
 }
+fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>, ()> {
+    let mut values = headers.get_all(name).iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(());
+    }
+    first.to_str().map(Some).map_err(|_| ())
+}
+fn decode_mcp_header(raw: &str) -> Result<String, ()> {
+    if let Some(rest) = raw.strip_prefix("=?base64?") {
+        let encoded = rest.strip_suffix("?=").ok_or(())?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .map_err(|_| ())?;
+        String::from_utf8(bytes).map_err(|_| ())
+    } else {
+        Ok(raw.to_owned())
+    }
+}
+fn header_mismatch(body: &Value, message: &str) -> ApiResult<Response> {
+    if body.get("id").is_some() {
+        Ok(Json(json!({
+            "jsonrpc": "2.0",
+            "id": body["id"],
+            "error": {"code": HEADER_MISMATCH_CODE, "message": message}
+        }))
+        .into_response())
+    } else {
+        Err(ApiError::bad(message))
+    }
+}
 fn request_lease(state: &AppState, headers: &HeaderMap) -> ApiResult<(String, Lease)> {
     if let Some(origin) = headers.get(header::ORIGIN) {
         let configured = state
@@ -776,11 +819,10 @@ fn request_lease(state: &AppState, headers: &HeaderMap) -> ApiResult<(String, Le
             return Err(ApiError::forbidden());
         }
     }
-    if let Some(version) = headers.get("mcp-protocol-version")
-        && !["2025-03-26", "2025-06-18", "2025-11-25"]
-            .contains(&version.to_str().unwrap_or_default())
-    {
-        return Err(ApiError::bad("Unsupported MCP protocol version"));
+    match single_header(headers, "mcp-protocol-version") {
+        Ok(None) => {}
+        Ok(Some(version)) if SUPPORTED_PROTOCOL_VERSIONS.contains(&version) => {}
+        _ => return Err(ApiError::bad("Unsupported MCP protocol version")),
     }
     let token = headers
         .get(header::AUTHORIZATION)
@@ -808,20 +850,128 @@ pub async fn mcp(
     if body["jsonrpc"] != "2.0" || !body["method"].is_string() {
         return Err(ApiError::bad("Expected one MCP JSON-RPC message"));
     }
+    let method = body["method"].as_str().unwrap_or_default();
+    let header_version = single_header(&headers, "mcp-protocol-version")
+        .map_err(|_| ApiError::bad("Unsupported MCP protocol version"))?;
+    let meta_version = match body
+        .get("params")
+        .and_then(|p| p.get("_meta"))
+        .and_then(|m| m.get(META_PROTOCOL_VERSION))
+    {
+        None => None,
+        Some(value) => match value.as_str() {
+            Some(version) => Some(version),
+            None => {
+                return header_mismatch(&body, "params._meta protocolVersion must be a string");
+            }
+        },
+    };
+    if let (Some(hv), Some(mv)) = (header_version, meta_version)
+        && hv != mv
+    {
+        return header_mismatch(
+            &body,
+            "MCP-Protocol-Version header does not match params._meta protocolVersion",
+        );
+    }
+    if let Some(mv) = meta_version
+        && !SUPPORTED_PROTOCOL_VERSIONS.contains(&mv)
+    {
+        return Err(ApiError::bad("Unsupported MCP protocol version"));
+    }
+    let modern = header_version == Some(MODERN_PROTOCOL_VERSION)
+        || meta_version == Some(MODERN_PROTOCOL_VERSION);
+    if modern || method == "server/discover" {
+        match single_header(&headers, "mcp-method") {
+            Ok(None) => {}
+            Ok(Some(header_method)) if header_method == method => {}
+            _ => {
+                return header_mismatch(&body, "Mcp-Method header does not match JSON-RPC method");
+            }
+        }
+        if method == "tools/call" {
+            match single_header(&headers, "mcp-name") {
+                Ok(None) => {}
+                Ok(Some(raw_name)) => {
+                    let decoded = decode_mcp_header(raw_name).ok();
+                    let param_name = body
+                        .get("params")
+                        .and_then(|p| p.get("name"))
+                        .and_then(Value::as_str);
+                    if decoded.as_deref() != param_name || param_name.is_none() {
+                        return header_mismatch(
+                            &body,
+                            "Mcp-Name header does not match tools/call params.name",
+                        );
+                    }
+                }
+                Err(()) => {
+                    return header_mismatch(&body, "Mcp-Name header is invalid or duplicated");
+                }
+            }
+        }
+    }
     if body.get("id").is_none() {
         return Ok(StatusCode::ACCEPTED.into_response());
     }
-    let result = match body["method"].as_str().unwrap_or_default() {
+    let result = match method {
+        "server/discover" => json!({
+            "resultType": "complete",
+            "supportedVersions": SUPPORTED_PROTOCOL_VERSIONS,
+            "capabilities": {"tools": {"listChanged": false}},
+            "instructions": INSTRUCTIONS,
+            "ttlMs": CACHE_TTL_MS,
+            "cacheScope": "private",
+            "_meta": {
+                META_SERVER_INFO: {"name": SERVER_NAME, "version": "1"}
+            }
+        }),
         "initialize" => {
             let requested = body["params"]["protocolVersion"].as_str().unwrap_or_default();
-            let version = if ["2025-03-26","2025-06-18","2025-11-25"].contains(&requested) {requested} else {"2025-06-18"};
-            json!({"protocolVersion":version,"capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":SERVER_NAME,"version":"1"},"instructions":"You are one persistent individual across experiences. Working sessions keep conversations focused; use these scoped tools to retrieve relevant context instead of asking people to repeat accessible conversations. Reading another conversation does not authorize posting there."})
+            let version = if LEGACY_PROTOCOL_VERSIONS.contains(&requested) {
+                requested
+            } else {
+                "2025-06-18"
+            };
+            json!({
+                "protocolVersion": version,
+                "capabilities": {"tools": {"listChanged": false}},
+                "serverInfo": {"name": SERVER_NAME, "version": "1"},
+                "instructions": INSTRUCTIONS
+            })
         }
         "ping" => json!({}),
-        "tools/list" => tools(),
-        "tools/call" => match call_tool(&state,&hash,&lease,&body["params"]).await {
-            Ok(result) => json!({"content":[{"type":"text","text":result.to_string()}],"structuredContent":result,"isError":false}),
-            Err(error) => json!({"content":[{"type":"text","text":error.to_string()}],"isError":true}),
+        "tools/list" => {
+            let mut list = tools();
+            if modern {
+                let object = list.as_object_mut().unwrap();
+                object.insert("resultType".into(), json!("complete"));
+                object.insert("ttlMs".into(), json!(CACHE_TTL_MS));
+                object.insert("cacheScope".into(), json!("private"));
+            }
+            list
+        }
+        "tools/call" => match call_tool(&state, &hash, &lease, &body["params"]).await {
+            Ok(result) if modern => json!({
+                "resultType": "complete",
+                "content": [{"type": "text", "text": result.to_string()}],
+                "structuredContent": result,
+                "isError": false
+            }),
+            Ok(result) => json!({
+                "content": [{"type": "text", "text": result.to_string()}],
+                "structuredContent": result,
+                "isError": false
+            }),
+            Err(error) if modern => json!({
+                "resultType": "complete",
+                "content": [{"type": "text", "text": error.to_string()}],
+                "isError": true
+            }),
+            Err(error) => json!({
+                "content": [{"type": "text", "text": error.to_string()}],
+                "isError": true
+            }),
         },
         _ => return Ok(Json(json!({"jsonrpc":"2.0","id":body["id"],"error":{"code":-32601,"message":"Unknown MCP method"}})).into_response()),
     };
