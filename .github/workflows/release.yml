@@ -37,6 +37,7 @@ jobs:
     env:
       RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
       CARGO_BUILD_TARGET: ${{ matrix.target }}
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
       CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
     steps:
@@ -59,12 +60,25 @@ jobs:
         run: echo 'C:/Program Files/Git/usr/bin' >> "$GITHUB_PATH"
       - name: Install Rust
         run: rustup toolchain install 1.93.0 --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: "agent-instance-${{ matrix.target }}-1.93.0"
+          cache-on-failure: true
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/private-python
+          key: private-python-${{ matrix.target }}-${{ hashFiles('scripts/vendor/python/lock.json') }}
       - name: Test and build
         run: |
-          if [[ "$RUNNER_OS" == Linux ]]; then python scripts/test-installation.py; fi
-          python scripts/test-native-installation.py
-          python scripts/test-provisioning.py
-          python scripts/test-consumer-bundle.py
+          tests=(
+            scripts/test-native-installation.py
+            scripts/test-provisioning.py
+            scripts/test-consumer-bundle.py
+          )
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            tests=(scripts/test-installation.py "${tests[@]}")
+          fi
+          python scripts/run-python-tests.py "${tests[@]}"
           cargo +1.93.0 test --locked
           cargo +1.93.0 build --release --locked
           suffix=""; if [[ "$RUNNER_OS" == Windows ]]; then suffix=.exe; fi

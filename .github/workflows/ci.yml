@@ -13,8 +13,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
     runs-on: ${{ matrix.runner }}
+    env:
+      CARGO_BUILD_TARGET: ${{ matrix.target }}
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+      CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -23,37 +32,40 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libpam0g-dev libclang-dev pkg-config build-essential cmake
       - name: Install Rust without changing the runner default
         run: rustup toolchain install 1.93.0 --profile minimal --component clippy --component rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: "agent-instance-${{ matrix.target }}-1.93.0"
+          cache-on-failure: true
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/private-python
+          key: private-python-${{ matrix.target }}-${{ hashFiles('scripts/vendor/python/lock.json') }}
       - name: Check optional Codex adapter and standalone package
         run: |
           python3 -m unittest discover -s prototypes/codex-app-server -v
           python3 scripts/package-codex-adapter.py --output "$RUNNER_TEMP/codex-adapter"
-      - name: Check optional container administration contracts
-        run: python3 ops/container/test_container.py
-      - name: Check installation updater recovery
+      - name: Check installation, updater, provisioning, and bundle boundaries
         run: |
-          python3 ops/updates/test_worker.py
-          python3 ops/updates/test_component_schedule.py
-          python3 ops/updates/test_scoped_helper_refresh.py
-          python3 ops/updates/test_launchd_stop.py
-          python3 ops/updates/test_github_metadata.py
-          python3 ops/updates/test_container_provider.py
-          python3 ops/updates/test_participants.py
-          python3 ops/updates/test_engine_provider.py
-          python3 ops/updates/test_install_updates.py
-          python3 ops/updates/test_enrollment_race.py
-          python3 ops/updates/test_management_transport.py
-          python3 ops/updates/test_incus_provider.py
-          python3 ops/updates/test_incus_enrollment.py
-      - name: Check installation contracts
-        run: python3 scripts/test-installation.py
-      - name: Check release retries preserve published assets
-        run: python3 scripts/test-upload-release.py
-      - name: Check runtime provisioning boundaries
-        run: python3 scripts/test-provisioning.py
-      - name: Check windowless setup and helper boundaries
-        run: python3 scripts/test-windowless.py
-      - name: Check consumer bundle integrity boundaries
-        run: python3 scripts/test-consumer-bundle.py
+          python3 scripts/run-python-tests.py \
+            ops/container/test_container.py \
+            ops/updates/test_worker.py \
+            ops/updates/test_component_schedule.py \
+            ops/updates/test_scoped_helper_refresh.py \
+            ops/updates/test_launchd_stop.py \
+            ops/updates/test_github_metadata.py \
+            ops/updates/test_container_provider.py \
+            ops/updates/test_participants.py \
+            ops/updates/test_engine_provider.py \
+            ops/updates/test_install_updates.py \
+            ops/updates/test_enrollment_race.py \
+            ops/updates/test_management_transport.py \
+            ops/updates/test_incus_provider.py \
+            ops/updates/test_incus_enrollment.py \
+            scripts/test-installation.py \
+            scripts/test-upload-release.py \
+            scripts/test-provisioning.py \
+            scripts/test-windowless.py \
+            scripts/test-consumer-bundle.py
       - name: Check formatting
         run: cargo +1.93.0 fmt --all -- --check
       - name: Test
@@ -66,6 +78,8 @@ jobs:
         if: matrix.runner == 'ubuntu-24.04'
         with:
           node-version: 22
+          cache: npm
+          cache-dependency-path: ui/tests/package-lock.json
       - name: Install browser test dependencies
         if: matrix.runner == 'ubuntu-24.04'
         working-directory: ui/tests
@@ -73,7 +87,7 @@ jobs:
       - name: Check update dashboard and programmable view
         if: matrix.runner == 'ubuntu-24.04'
         env:
-          AGENT_INSTANCE_BINARY: ${{ github.workspace }}/target/release/agent-instance
+          AGENT_INSTANCE_BINARY: ${{ github.workspace }}/target/${{ matrix.target }}/release/agent-instance
         run: node ui/tests/updates.mjs && node ui/tests/service-connections.mjs
       - name: Check client view intent across concurrent edits
         if: matrix.runner == 'ubuntu-24.04'
@@ -83,35 +97,34 @@ jobs:
       - name: Check owner development setup and programmable view
         if: matrix.runner == 'ubuntu-24.04'
         env:
-          AGENT_INSTANCE_BINARY: ${{ github.workspace }}/target/release/agent-instance
+          AGENT_INSTANCE_BINARY: ${{ github.workspace }}/target/${{ matrix.target }}/release/agent-instance
         run: node ui/tests/development.mjs
       - name: Check attention review and configuration controls
         if: matrix.runner == 'ubuntu-24.04'
         env:
-          AGENT_INSTANCE_BINARY: ${{ github.workspace }}/target/release/agent-instance
+          AGENT_INSTANCE_BINARY: ${{ github.workspace }}/target/${{ matrix.target }}/release/agent-instance
         run: node ui/tests/attention.mjs
       - name: Check shared approval settings and revocation
         if: matrix.runner == 'ubuntu-24.04'
         env:
-          AGENT_INSTANCE_BINARY: ${{ github.workspace }}/target/release/agent-instance
+          AGENT_INSTANCE_BINARY: ${{ github.workspace }}/target/${{ matrix.target }}/release/agent-instance
         run: node ui/tests/approvals.mjs
       - name: Check native account and model migration controls
         if: matrix.runner == 'ubuntu-24.04'
         env:
-          AGENT_INSTANCE_BINARY: ${{ github.workspace }}/target/release/agent-instance
+          AGENT_INSTANCE_BINARY: ${{ github.workspace }}/target/${{ matrix.target }}/release/agent-instance
         run: node ui/tests/native-account.mjs
       - name: Check model-free identity events across TLS and stdio
-        run: python3 tests/identity_wss_live.py --binary target/release/agent-instance
+        run: python3 tests/identity_wss_live.py --binary "target/${{ matrix.target }}/release/agent-instance"
       - name: Check real PAM with a disposable account
-        run: python3 tests/pam_live.py --binary target/release/agent-instance
+        run: python3 tests/pam_live.py --binary "target/${{ matrix.target }}/release/agent-instance"
       - name: Package verified candidate
         run: |
-          python3 scripts/package-release.py --binary target/release/agent-instance --output dist --target "$(rustc +1.93.0 -vV | sed -n 's/^host: //p')" --commit "$(git rev-parse HEAD)"
+          python3 scripts/package-release.py --binary "target/${{ matrix.target }}/release/agent-instance" --output dist --target "${{ matrix.target }}" --commit "$(git rev-parse HEAD)"
       - name: Package and verify consumer setup without developer tools
         run: |
-          target="$(rustc +1.93.0 -vV | sed -n 's/^host: //p')"
-          python3 scripts/package-consumer.py --binary target/release/agent-instance --output dist --target "$target" --commit "$(git rev-parse HEAD)" --cache "$RUNNER_TEMP/private-python"
-          python3 tests/consumer_bundle_live.py --bundle "dist/agent-instance-consumer-$target.zip"
+          python3 scripts/package-consumer.py --binary "target/${{ matrix.target }}/release/agent-instance" --output dist --target "${{ matrix.target }}" --commit "$(git rev-parse HEAD)" --cache "$RUNNER_TEMP/private-python"
+          python3 tests/consumer_bundle_live.py --bundle "dist/agent-instance-consumer-${{ matrix.target }}.zip"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: candidate-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
@@ -141,6 +154,7 @@ jobs:
         shell: bash
     env:
       CARGO_BUILD_TARGET: ${{ matrix.target }}
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
       CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
     steps:
@@ -153,23 +167,32 @@ jobs:
           architecture: ${{ matrix.python_arch }}
       - name: Install Rust
         run: rustup toolchain install 1.93.0 --profile minimal --component clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: "agent-instance-${{ matrix.target }}-1.93.0"
+          cache-on-failure: true
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/private-python
+          key: private-python-${{ matrix.target }}-${{ hashFiles('scripts/vendor/python/lock.json') }}
       - name: Include the Windows OpenSSL test tool
         if: runner.os == 'Windows'
         run: echo 'C:/Program Files/Git/usr/bin' >> "$GITHUB_PATH"
       - name: Check native installer and runtime boundaries
         run: |
-          python ops/updates/test_worker.py
-          python ops/updates/test_component_schedule.py
-          python ops/updates/test_scoped_helper_refresh.py
-          python ops/updates/test_launchd_stop.py
-          python ops/updates/test_launchd_stop_live.py
-          python ops/updates/test_github_metadata.py
-          python ops/updates/test_install_updates.py
-          python ops/updates/test_enrollment_race.py
-          python scripts/test-native-installation.py
-          python scripts/test-windowless.py
-          python scripts/test-provisioning.py
-          python scripts/test-consumer-bundle.py
+          python scripts/run-python-tests.py \
+            ops/updates/test_worker.py \
+            ops/updates/test_component_schedule.py \
+            ops/updates/test_scoped_helper_refresh.py \
+            ops/updates/test_launchd_stop.py \
+            ops/updates/test_launchd_stop_live.py \
+            ops/updates/test_github_metadata.py \
+            ops/updates/test_install_updates.py \
+            ops/updates/test_enrollment_race.py \
+            scripts/test-native-installation.py \
+            scripts/test-windowless.py \
+            scripts/test-provisioning.py \
+            scripts/test-consumer-bundle.py
       - name: Test native executable and process boundaries
         run: cargo +1.93.0 test --locked
       - name: Lint native code
