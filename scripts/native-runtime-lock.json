@@ -1,42 +1,42 @@
 {
-  "version": "0.15.20",
+  "version": "0.15.21",
   "repository": "microsoft/amplifier-constellation-runtime",
   "assets": [
     {
       "platform": "linux-aarch64",
-      "binary_sha256": "72791d11194ff34e9d484c000686d4290f9bfe7aeaae7eb3dc16351fac792515",
-      "asset": "agent-runtime-0.15.20-linux-aarch64.tar.gz",
-      "asset_sha256": "e7ff63521ae08eeb1a4b6704639b300b6d18fb38d7ad78bbe877ec42bbb9f828"
+      "binary_sha256": "e9e0b1c38fd3082ab5f98f184021887c382ef1b748cb3c67d175feb475ea1643",
+      "asset": "agent-runtime-0.15.21-linux-aarch64.tar.gz",
+      "asset_sha256": "10b5dc36be8d4206ae7ae0d4f0b6f7faa9d2e084b3bc3a4028d6a2b228b844ed"
     },
     {
       "platform": "linux-x86_64",
-      "binary_sha256": "5bb97cef5d4d65db680853ea5eafabf4615b6009ee06f6ce73751aa51c40c83a",
-      "asset": "agent-runtime-0.15.20-linux-x86_64.tar.gz",
-      "asset_sha256": "a60a0f4f1d71795b3dd754832384f1467487db30ec94e14acea7cb346b0ab5e1"
+      "binary_sha256": "bbabc84653f3e975d427d1f9eff5a344048b2973d62d7d15e96a084b23135df8",
+      "asset": "agent-runtime-0.15.21-linux-x86_64.tar.gz",
+      "asset_sha256": "68a68ade95a9f0fa63786f4d8332826ab5c151615acf0aa09730da0aae24f220"
     },
     {
       "platform": "windows-aarch64",
-      "binary_sha256": "ad3a28cc7d0fb92d203c3e8cb87a72c415d34f353e11f3f079cef89f48ff6c36",
-      "asset": "agent-runtime-0.15.20-windows-aarch64.zip",
-      "asset_sha256": "91e7f5a306f50c9d18b7d5ff495dfead0486d283e0c8b95dc0e72e966835649c"
+      "binary_sha256": "4d6d2726b68e387d5880715d5a7ea442e82aad9fad2dd248ba6a36cd19be0363",
+      "asset": "agent-runtime-0.15.21-windows-aarch64.zip",
+      "asset_sha256": "65ea8506b1178e924955081ae54342286bc424bb0464ba1659edd35c061188bd"
     },
     {
       "platform": "windows-x86_64",
-      "binary_sha256": "cd271c403e26e9ccc90c5b70447535966ebcbc816fbb746f018adb48ee694e0a",
-      "asset": "agent-runtime-0.15.20-windows-x86_64.zip",
-      "asset_sha256": "5a61f48eae369fbbbab0354b5fbc704c4aa18a9a5de5203d86777583b704e852"
+      "binary_sha256": "d519da05382c9c66635c14e4a002a90fa19c1ac1583d7df4c97fc1173a3196f0",
+      "asset": "agent-runtime-0.15.21-windows-x86_64.zip",
+      "asset_sha256": "6754e7dd9ba2e0c23a0dbe5de800f2b7d27132a09d7ec21048c0e7782862a944"
     },
     {
       "platform": "macos-aarch64",
-      "binary_sha256": "2829e84ccf1b04daae14e0ca345118c9441ff20a00a36dba0d960cd8ca366168",
-      "asset": "agent-runtime-0.15.20-macos-aarch64.tar.gz",
-      "asset_sha256": "f97855a0dddfeb943b4dfdebd497f3d39771680f40e71338ecc12e8dfdf312ac"
+      "binary_sha256": "88626b3f18d09d45d8947050cb712c97bb91fedad3e00c763e2693cc535db157",
+      "asset": "agent-runtime-0.15.21-macos-aarch64.tar.gz",
+      "asset_sha256": "406f81618c8e0a177e2c004962b4b8b5529dab8c0ec9f22f6f8ecfa5e1a7903c"
     },
     {
       "platform": "macos-x86_64",
-      "binary_sha256": "6ccbb009274786e52726c8e9e311bfd264c400a0b117bd333295856c546b9eba",
-      "asset": "agent-runtime-0.15.20-macos-x86_64.tar.gz",
-      "asset_sha256": "3f85b056dc55c21acbeb4831d67fb1746d215cac0f3a40cbbfd07a0cecdecc36"
+      "binary_sha256": "6a49d9791e741532a65c541fb07960d6c300efe37d3099820462f652c1e1b885",
+      "asset": "agent-runtime-0.15.21-macos-x86_64.tar.gz",
+      "asset_sha256": "8d0665fa9c32c9682a69b460f11a2e9db1d7de3435ad3ae4f951e869a0df86c7"
     }
   ]
 }
