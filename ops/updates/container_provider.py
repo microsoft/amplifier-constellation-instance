@@ -11,9 +11,14 @@ from pathlib import Path
 def read(path): return json.loads(Path(path).read_text())
 def write(path, value):
     path=Path(path); path.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
-    with tempfile.NamedTemporaryFile(dir=path.parent,mode='w',delete=False) as f:
-        json.dump(value,f,indent=2);f.flush();os.fsync(f.fileno());name=f.name
-    os.chmod(name,0o600);os.replace(name,path)
+    temporary=None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent,mode='w',delete=False,encoding='utf-8') as f:
+            temporary=Path(f.name)
+            json.dump(value,f,indent=2);f.flush();os.fsync(f.fileno())
+        temporary.chmod(0o600);os.replace(temporary,path)
+    finally:
+        if temporary is not None:temporary.unlink(missing_ok=True)
 def run(*args):
     return subprocess.run(args,check=True,capture_output=True,text=True,timeout=600).stdout.strip()
 def inspect(name): return json.loads(run('docker','inspect',name))[0]

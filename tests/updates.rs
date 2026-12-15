@@ -184,3 +184,43 @@ async fn operation_payloads_cannot_select_host_commands_or_sources() {
     // A read-only observer cannot change the instance-wide switch.
     let _ = auth::digest("observer");
 }
+
+#[tokio::test]
+async fn partial_check_errors_and_degraded_participants_remain_visible_and_checkable() {
+    let (_d, s) = fixture();
+    let helper = json!({
+        "state": "degraded",
+        "components": [
+            {"id": "instance", "version": "1.0.0", "available": false},
+            {"id": "minecraft", "available": false, "check_error": {
+                "stage": "plan", "type": "CommandFailed", "returncode": 23,
+                "stderr": "ContinuityError: [provider details withheld]"
+            }}
+        ],
+        "participant_warnings": [{
+            "id": "slack", "action": "verify", "attempts": 5,
+            "message": "Core Instance verified; participant still degraded."
+        }],
+        "transaction": null,
+        "recovery_outcome": "rolled_back"
+    });
+    let (code, value) = api(&s, "POST", "updates/report", json!({"status": helper}), true).await;
+    assert_eq!(code, 200);
+    assert_eq!(value["helper"]["components"], helper["components"]);
+    assert_eq!(
+        value["helper"]["participant_warnings"],
+        helper["participant_warnings"]
+    );
+    assert_eq!(value["helper"]["recovery_outcome"], "rolled_back");
+    assert_eq!(value["draining"], false);
+    let (code, request) = api(
+        &s,
+        "POST",
+        "updates",
+        json!({"action": "check", "request_id": uuid::Uuid::new_v4().to_string()}),
+        true,
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(request["pending"], true);
+}

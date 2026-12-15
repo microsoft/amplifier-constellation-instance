@@ -33,11 +33,14 @@ def load_worker(worker):
 def publish_helper(path,content,mode=0o600):
     """Publish one complete helper; an interrupted copy is never executable."""
     path.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
-    with tempfile.NamedTemporaryFile(dir=path.parent,delete=False) as output:
-        output.write(content);output.flush();os.fsync(output.fileno());temporary=Path(output.name)
+    temporary=None
     try:
+        with tempfile.NamedTemporaryFile(dir=path.parent,delete=False) as output:
+            temporary=Path(output.name)
+            output.write(content);output.flush();os.fsync(output.fileno())
         temporary.chmod(mode);os.replace(temporary,path)
-    finally:temporary.unlink(missing_ok=True)
+    finally:
+        if temporary is not None:temporary.unlink(missing_ok=True)
 
 @contextlib.contextmanager
 def enrollment_owner(w,state,timeout=30):

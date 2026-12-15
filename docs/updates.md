@@ -109,6 +109,34 @@ and new messages are not overwritten by old backups. Unknown delivery outcomes
 prevent cutover and require reconciliation. The update request remains queued or
 in progress until the receipt says succeeded, rolled back, or failed.
 
+Checks isolate failures by component. A broken optional command provider reports
+`available: false` with structured `check_error` (stage, exception type and, for a
+failed command, exit code and a redacted stderr label). Healthy components can
+still be planned, verified and updated. No raw provider stderr, command arguments
+or credentials are published. `check_failed` means no component could be checked;
+`degraded` means some checks or a secondary participant remain unhealthy, not that
+everything is current. The dashboard shows these failures and participant warnings.
+
+Recovery retries use persisted backoff (5, 15, 45, 120, 300 seconds, then at most
+once every 15 minutes), including after helper restarts. Failed applied-version
+participant verification still rolls back. After five failures verifying a
+rolled-back/unchanged participant, or five missing restore acknowledgments, the
+helper independently rechecks component hashes, provider verification and the
+authenticated core Instance identity. Only a settled, healthy core permits it to
+clear the transaction as `degraded`, retaining `participant_warnings` and the
+actual `recovery_outcome`. This does not claim the participant verified or resumed.
+Successful later participant checks clear the corresponding warnings. Partial
+rollback, changed enrollment/context, missing or changed backup, and failed core
+verification retain their recovery lock and backoff; they cannot become warnings.
+Once restoration has begun, recovery never undoes the verified release.
+
+Atomic writes remove failed temporary files. Hourly housekeeping removes ordinary
+atomic-write `tmp` files older than 24 hours within private updater state, without
+following symlinks. `participant-failures/` keeps its newest 25 ordinary receipts.
+Plan retention keeps the newest five plan directories plus any current, rollback,
+active-transaction and referenced discovery plans. Retention never removes an
+active transaction's rollback backup.
+
 ## API and CLI
 
 - `GET /api/v1/updates`: policy, helper health, versions, plan and durable request.

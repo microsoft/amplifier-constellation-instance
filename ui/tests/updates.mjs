@@ -39,6 +39,11 @@ try{
  await page.getByText('Minecraft will install automatically when idle.').waitFor();
  await page.getByRole('cell',{name:'0.3.0 (on request)'}).waitFor();
  pass('Shows the enrolled idle component and the available manual update');
+ await call('POST','updates/report',{status:{state:'degraded',participant_warnings:[{id:'slack',action:'verify',message:'Core Instance verified; participant still degraded.'}],components:[{id:'minecraft',version:'1.0.0',available:false,check_error:{stage:'plan',code:'command_failed'}}]}});
+ await page.evaluate(()=>window.agentInstanceControl.perform('refresh'));
+ await page.getByRole('cell',{name:'Check failed (Plan)'}).waitFor();
+ await page.getByText('Slack · Verify: Core Instance verified; participant still degraded.').waitFor();
+ pass('Broken component checks are not labelled current and participant warnings remain visible');
  await page.evaluate(()=>window.agentInstanceControl.perform('updates.check'));
  value=await call('GET','updates');assert.equal(value.request.action,'check');assert.equal(value.request.pending,true);
  await call('POST','updates/report',{status:{state:'up_to_date'},finished_request:value.request.id});
