@@ -5,7 +5,7 @@ The registration file is private operator input, never supplied by an agent.
 The authenticated instance API supplies only action/plan IDs and policy choices.
 """
 import argparse, base64, contextlib, datetime, email.utils, errno, hashlib, io, ipaddress, json, os, platform, re, shutil
-import sqlite3, ssl, subprocess, sys, tarfile, tempfile, threading, time, urllib.error, urllib.request, uuid, zipfile
+import sqlite3, ssl, stat, subprocess, sys, tarfile, tempfile, threading, time, urllib.error, urllib.request, uuid, zipfile
 from pathlib import Path
 
 def child_creationflags():
@@ -20,6 +20,10 @@ CRITICAL = {'stopping','swapping','verifying','rolling_back'}
 PARTICIPANT_ACTIONS = ('prepare','verify','restore')
 WHEN_IDLE_COMPONENTS_VERSION = 1
 LIMIT = 256*1024*1024
+PARTICIPANT_RETRIES = 5
+FAILURE_RECEIPTS = 25
+RETAINED_PLANS = 5
+RECOVERY_DELAYS = (5, 15, 45, 120, 300, 900)
 MANAGEMENT_PATHS = {'status','updates','updates/report','service-connections','service-connections/report'}
 HELPER_FILES = {'worker.py','engine_provider.py','container_provider.py','incus_provider.py',
                 'provision-backend.py','container/install.py','container/bridge.py',
@@ -58,10 +62,14 @@ def publish_helper_files(root,files):
     for name in sorted(decoded,key=lambda n:n=='worker.py'):
         path=root/name;path.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
         if path.parent.resolve()!=path.parent or path.is_symlink():raise ValueError('helper_export_symlink')
-        with tempfile.NamedTemporaryFile(dir=path.parent,delete=False) as out:
-            out.write(decoded[name]);out.flush();os.fsync(out.fileno());temporary=Path(out.name)
-        try:temporary.chmod(0o700 if name=='worker.py' else 0o600);os.replace(temporary,path)
-        finally:temporary.unlink(missing_ok=True)
+        temporary=None
+        try:
+            with tempfile.NamedTemporaryFile(dir=path.parent,delete=False) as out:
+                temporary=Path(out.name)
+                out.write(decoded[name]);out.flush();os.fsync(out.fileno())
+            temporary.chmod(0o700 if name=='worker.py' else 0o600);os.replace(temporary,path)
+        finally:
+            if temporary is not None:temporary.unlink(missing_ok=True)
 
 class LockBusy(BlockingIOError):
     """The existing owner still holds a local installation lock."""
@@ -86,9 +94,59 @@ def enrollment_idle(state,root):
 def read(path): return json.loads(Path(path).read_text())
 def write(path,value):
     path=Path(path);path.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
-    with tempfile.NamedTemporaryFile(dir=path.parent,mode='w',delete=False,encoding='utf-8') as f:
-        json.dump(value,f,indent=2);f.flush();os.fsync(f.fileno());name=f.name
-    os.chmod(name,0o600);os.replace(name,path)
+    temporary=None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent,mode='w',delete=False,encoding='utf-8') as f:
+            temporary=Path(f.name)
+            json.dump(value,f,indent=2);f.flush();os.fsync(f.fileno())
+        temporary.chmod(0o600);os.replace(temporary,path)
+    finally:
+        if temporary is not None:temporary.unlink(missing_ok=True)
+
+def prune_receipts(folder,limit=FAILURE_RECEIPTS):
+    """Only ordinary receipt files in this helper-owned directory; never links."""
+    folder=Path(folder)
+    if not folder.is_dir() or folder.is_symlink():return
+    files=[p for p in folder.iterdir() if stat.S_ISREG(p.lstat().st_mode)]
+    for path in sorted(files,key=lambda p:(p.stat().st_mtime_ns,p.name),reverse=True)[limit:]:
+        path.unlink(missing_ok=True)
+
+def prune_stale_temps(root,now=None):
+    """Recover crash-left atomic-write files, not arbitrary temporary folders."""
+    cutoff=(time.time() if now is None else now)-86400
+    for directory,folders,files in os.walk(root,followlinks=False):
+        # This is private updater state, not an installed engine or agent home.
+        folders[:]=[name for name in folders if not (Path(directory)/name).is_symlink()]
+        for name in files:
+            if not re.fullmatch(r'tmp[a-z0-9_]{8}',name):continue
+            path=Path(directory)/name;info=path.lstat()
+            if stat.S_ISREG(info.st_mode) and info.st_mtime<cutoff:path.unlink(missing_ok=True)
+
+class CommandFailed(RuntimeError):
+    def __init__(self,returncode,stderr):
+        super().__init__('command_failed')
+        self.returncode=returncode
+        # Arbitrary provider stderr can include credentials, argv and private
+        # context. Publish only a known exception label, never its prose.
+        labels=('ContinuityError','Refused','ValueError','RuntimeError','OSError',
+                'PermissionError','FileNotFoundError','TimeoutError')
+        tail=stderr[-8192:].decode(errors='replace') if isinstance(stderr,bytes) else str(stderr or '')[-8192:]
+        label=next((name for name in labels if re.search(r'\b'+name+r'\b',tail)),None)
+        self.stderr_summary=(label+': ' if label else '')+'[provider details withheld]'
+
+class ComponentChecksFailed(RuntimeError):
+    pass
+
+class ParticipantIntegrityError(ValueError):
+    """Context tampering is never a degradable participant outage."""
+
+def check_error(error,stage):
+    result={'stage':stage,'type':type(error).__name__}
+    if isinstance(error,CommandFailed):
+        result.update(code='command_failed',returncode=error.returncode,stderr=error.stderr_summary)
+    elif isinstance(error,subprocess.TimeoutExpired):result['code']='command_timeout'
+    elif isinstance(error,GitHubRateLimited):result.update(code='github_rate_limited',retry_at_ms=error.retry_at_ms)
+    return result
 def digest(path):
     result=hashlib.sha256()
     with Path(path).open('rb') as f:
@@ -96,7 +154,7 @@ def digest(path):
     return result.hexdigest()
 def run(argv,timeout=90,env=None):
     p=subprocess.run([str(a) for a in argv],capture_output=True,stdin=subprocess.DEVNULL,timeout=timeout,env=env,creationflags=child_creationflags())
-    if p.returncode: raise RuntimeError('command_failed')
+    if p.returncode: raise CommandFailed(p.returncode,p.stderr)
     return p.stdout
 
 def stop_launchd(service,timeout=90):
@@ -416,7 +474,7 @@ class Worker:
             public['helper_refresh']={'pending':True,'binary_sha256':public['helper_refresh']['binary_sha256']}
         tx=public.get('transaction')
         if tx:
-            public['transaction']={k:tx.get(k) for k in ('id','plan_id','phase','outcome','attempted','restored')}
+            public['transaction']={k:tx.get(k) for k in ('id','plan_id','phase','outcome','attempted','restored','released_degraded','recovery_failures','next_retry_at_ms')}
             public['transaction']['participants']=[p['id'] for p in tx['participants']]
         return self.api('updates/report',{'status':public,'finished_request':finished,'drain_seconds':60 if drain else 0})
     def full_restart_scope(self):
@@ -562,29 +620,46 @@ class Worker:
         self.save(state='checking',error=None);self.report();components=[]
         offers = {part['id']:part for part in discovery['components']} if discovery else {}
         when_idle_components = self.when_idle_components(policy) if discovery else None
+        failures=[]
         for p in self.c['components']:
-            if discovery and p['id'] not in when_idle_components:
-                offer = offers[p['id']]
-                part = dict(offer, available=False, available_at_check=offer['available'],
-                            reason='outside_idle_selection')
-                result = {'available':False, 'version':offer['version'], 'reason':'outside_idle_selection'}
-            elif p.get('provider','github')=='github':
-                part = candidate(p,policy['channel'],folder)
-            else:
-                current=json.loads(run(p['commands']['status']).decode())
-                result = json.loads(self.provider_call(p,'plan',folder).decode())
-                part={'id':p['id'],'available':bool(result['available']),'version':str(current.get('version','')),'target_version':str(result.get('version','')),'provider':'command'}
+            stage='candidate'
+            try:
+                if discovery and p['id'] not in when_idle_components:
+                    offer = offers[p['id']]
+                    part = dict(offer, available=False, available_at_check=offer['available'],
+                                reason='outside_idle_selection')
+                    result = {'available':False, 'version':offer.get('version',''), 'reason':'outside_idle_selection'}
+                elif p.get('provider','github')=='github':
+                    part = candidate(p,policy['channel'],folder)
+                else:
+                    stage='status';current=json.loads(run(p['commands']['status']).decode())
+                    stage='plan';result=json.loads(self.provider_call(p,'plan',folder).decode())
+                    if not isinstance(result.get('available'),bool):raise ValueError('invalid_provider_availability')
+                    part={'id':p['id'],'available':result['available'],'version':str(current.get('version','')),'target_version':str(result.get('version','')),'provider':'command'}
+                if p.get('provider')=='command' and p.get('protocol')==2 and not part.get('check_error'):
+                    stage='freeze_plan';file=folder/(p['id']+'.provider.json')
+                    write(file,{'id':identifier,'component':p['id'],'plan':result})
+                    part['provider_plan_sha256']=digest(file)
+            except Exception as error:
+                failures.append(error)
+                previous=next((x for x in self.state.get('components',[]) if x['id']==p['id']),{})
+                part={'id':p['id'],'version':previous.get('version',''),'available':False,
+                      'check_error':check_error(error,stage)}
+                if p.get('provider')=='command':part['provider']='command'
+                else:
+                    # Keep independent verification of unchanged local binaries.
+                    # If even this fails, apply still refuses rather than making
+                    # an unverified backup of a broken installation.
+                    try:part['installed_sha256']=digest(p['binary'])
+                    except OSError:pass
             if discovery and p['id'] in when_idle_components:
                 # Command providers own their opaque staging paths and receipts for each
                 # plan ID. Compare the public offer before sealing the new execution.
                 expected = dict(offers[p['id']])
                 expected.pop('provider_plan_sha256', None)
-                if part != expected or (part['available'] and not part.get('target_version')):
+                actual=dict(part);actual.pop('provider_plan_sha256',None)
+                if not part.get('check_error') and (actual != expected or (part['available'] and not part.get('target_version'))):
                     raise ValueError('scheduled_component_offer_changed')
-            if p.get('provider')=='command' and p.get('protocol')==2:
-                file=folder/(p['id']+'.provider.json')
-                write(file,{'id':identifier,'component':p['id'],'plan':result})
-                part['provider_plan_sha256']=digest(file)
             components.append(part)
         plan={'id':identifier,'components':components,'policy_revision':policy['revision'],'channel':policy['channel'],'created_at':int(time.time()*1000)}
         if discovery:
@@ -598,21 +673,48 @@ class Worker:
         provenance = {}
         if 'when_idle_components' in self.c:
             provenance['discovery_plan_id'] = discovery['id'] if discovery else identifier
-        self.save(state='available' if any(p['available'] for p in components) else 'up_to_date',plan_id=identifier,components=components,last_check=int(time.time()*1000),github_retry_at_ms=0,github_rate_limit_count=0,**provenance)
+        checked=sum(not p.get('check_error') for p in components)
+        state='available' if any(p['available'] for p in components) else 'degraded' if checked and checked<len(components) else 'up_to_date' if checked else 'check_failed'
+        if checked:provenance.update(github_retry_at_ms=0,github_rate_limit_count=0)
+        self.save(state=state,plan_id=identifier,components=components,last_check=int(time.time()*1000),**provenance)
+        if not checked:
+            self.prune_plans();self.report()
+            limited=next((e for e in failures if isinstance(e,GitHubRateLimited)),None)
+            if limited:raise limited
+            raise ComponentChecksFailed('No enrolled component could be checked')
         self.prune_plans();self.report();return plan
     def prune_plans(self):
         keep={self.state.get('plan_id'),self.state.get('rollback_plan_id'),self.state.get('discovery_plan_id')}
-        if self.state.get('rollback_plan_id') and 'when_idle_components' in self.c:
-            applied = self.root/'plans'/self.state['rollback_plan_id']/'plan.json'
-            if applied.is_file():
-                keep.add(read(applied).get('discovery_plan_id'))
+        if self.state.get('transaction'):keep.add(self.state['transaction']['plan_id'])
+        root=self.root/'plans'
+        if not root.is_dir() or root.is_symlink():return
         folders=[]
-        for folder in (self.root/'plans').iterdir():
+        for folder in root.iterdir():
             try:uuid.UUID(folder.name)
             except ValueError:continue
             if folder.is_dir() and not folder.is_symlink():folders.append(folder)
-        for folder in sorted(folders,key=lambda p:p.stat().st_mtime,reverse=True)[3:]:
+        keep.update(p.name for p in sorted(folders,key=lambda p:p.stat().st_mtime_ns,reverse=True)[:RETAINED_PLANS])
+        # Retain dependencies of every retained plan, including active rollback
+        # and scheduled-discovery proofs. No transaction can lose its backup.
+        pending=list(keep);by_id={p.name:p for p in folders}
+        while pending:
+            identifier=pending.pop();folder=by_id.get(identifier)
+            if folder is None or not (folder/'plan.json').is_file():continue
+            try:
+                if (folder/'plan.json').is_symlink():return
+                dependency=read(folder/'plan.json').get('discovery_plan_id')
+            except (OSError,ValueError):return  # Retain evidence rather than guess a dependency.
+            if dependency and dependency not in keep:keep.add(dependency);pending.append(dependency)
+        for folder in folders:
             if folder.name not in keep:shutil.rmtree(folder)
+    def maintenance(self):
+        now=time.time()
+        previous=getattr(self,'_maintenance_at',None)
+        if previous is not None and now-previous<3600:return
+        prune_stale_temps(self.root,now)
+        prune_receipts(self.root/'participant-failures')
+        self.prune_plans()
+        self._maintenance_at=now
     def allowed(self,policy,agent):
         current=self.api()['policy']
         if current['revision']!=policy['revision'] or agent and not current['agent_initiated']:raise ValueError('update_policy_changed')
@@ -654,9 +756,11 @@ class Worker:
             except Exception:pass
     def replace(self,source,dest):
         dest=Path(dest);temp=dest.with_name(dest.name+'.update-'+uuid.uuid4().hex)
-        shutil.copyfile(source,temp);temp.chmod(0o755)
-        with temp.open('r+b') as f:os.fsync(f.fileno())
-        os.replace(temp,dest)
+        try:
+            shutil.copyfile(source,temp);temp.chmod(0o755)
+            with temp.open('r+b') as f:os.fsync(f.fileno())
+            os.replace(temp,dest)
+        finally:temp.unlink(missing_ok=True)
     @staticmethod
     def installed_inventory(plan,rolled_back=False):
         # The plan is an immutable before/after receipt used for rollback. The
@@ -692,6 +796,7 @@ class Worker:
         for p in self.c['components']:
             if p.get('provider')=='command' and p.get('protocol')==2:
                 part=next(x for x in plan['components'] if x['id']==p['id'])
+                if part.get('check_error') and not part['available'] and p['id'] not in plan.get('provider_attempts',[]):continue
                 if digest(folder/(p['id']+'.provider.json'))!=part['provider_plan_sha256']:raise ValueError('provider_plan_changed')
     def apply_components(self,plan,policy,agent=False,rollback=False,scheduled=False):
         folder=self.root/'plans'/plan['id'];self.save(plan_id=plan['id'])
@@ -752,43 +857,119 @@ class Worker:
         changed={p['id'] for p in plan['components'] if p['available']}
         return [p for p in self.c.get('participants',[]) if changed.intersection(p['components'])]
     def participant_call(self,p,action,tx,outcome):
-        file=Path(tx['directory'])/(p['id']+'.json')
-        if digest(file)!=tx['contexts'][p['id']]:raise ValueError('participant_context_changed')
+        file=self.participant_context(p,tx)
         env={**os.environ,'CONSTELLATION_UPDATE_PLAN':str(file),'CONSTELLATION_UPDATE_OUTCOME':outcome,'CONSTELLATION_UPDATE_TRANSACTION':tx['id']}
-        # Compatibility verification can replay a large saved conversation.
-        # Keep pause/restore controls short without treating healthy replay as
-        # a failed update. This is management time, never agent work authority.
-        data=run(p['commands'][action],timeout=300 if action=='verify' else 30,env=env)
-        if len(data)>65536:raise ValueError('participant_response_limit')
-        value=json.loads(data)
-        key={'prepare':'ready','verify':'verified','restore':'restored'}[action]
-        if not isinstance(value.get(key),bool):raise ValueError('invalid_participant_response')
-        return value[key]
+        # Verification may replay a large saved conversation. Never send a prompt
+        # or create a replacement session to make a compatibility probe pass.
+        try:
+            data=run(p['commands'][action],timeout=300 if action=='verify' else 30,env=env)
+            if len(data)>65536:raise ValueError('participant_response_limit')
+            value=json.loads(data)
+            key={'prepare':'ready','verify':'verified','restore':'restored'}[action]
+            if not isinstance(value.get(key),bool):raise ValueError('invalid_participant_response')
+            return value[key]
+        finally:prune_receipts(self.root/'participant-failures')
+    def participant_context(self,p,tx):
+        file=Path(tx['directory'])/(p['id']+'.json')
+        if digest(file)!=tx['contexts'][p['id']]:raise ParticipantIntegrityError('participant_context_changed')
+        return file
     def transaction_save(self,tx,**values):
         tx.update(values);self.save(transaction=tx)
+    def defer_recovery(self,tx):
+        count=tx.get('recovery_failures',0)+1
+        delay=RECOVERY_DELAYS[min(count-1,len(RECOVERY_DELAYS)-1)]
+        self.transaction_save(tx,recovery_failures=count,next_retry_at_ms=int((time.time()+delay)*1000))
+        self.save(state='recovery_required',error='Update recovery is retrying with backoff; inspect participant warnings and transaction progress.')
+        prune_receipts(self.root/'participant-failures')
+    def verify_settled_components(self,tx):
+        """Release a secondary outage only after independent core verification.
+
+        Never used during cutover: a partial component apply/rollback, changed
+        registration, lost backup or failed provider verification keeps its lock.
+        Uptime is not a restart witness after several minutes of recovery.
+        """
+        if tx['phase'] not in ('restoring_checks','restoring'):raise ValueError('component_recovery_required')
+        plan=read(self.root/'plans'/tx['plan_id']/'plan.json')
+        if plan.get('registration_sha256',self.registration_digest())!=self.registration_digest():raise ValueError('update_enrollment_changed')
+        outcome=tx['outcome']
+        if outcome not in ('applied','rolled_back','unchanged'):raise ValueError('unknown_recovery_outcome')
+        self.validate_provider_plans(plan)
+        expected={}
+        for p in self.c['components']:
+            if p.get('provider','github')!='github':continue
+            part=next(x for x in plan['components'] if x['id']==p['id'])
+            if outcome=='rolled_back':
+                expected[p['id']]=plan['previous'][p['id']]
+                if digest(self.root/'plans'/plan['id']/(p['id']+'.previous'))!=expected[p['id']]:raise ValueError('rollback_digest_mismatch')
+            else:expected[p['id']]=part['sha256'] if outcome=='applied' and part['available'] else part['installed_sha256']
+        self.provider_verify(plan)
+        self.health(expected,{'instance':False,'services':[],'slack_homes':[]})
+    def restore_participant(self,p,action,tx,outcome):
+        self.participant_context(p,tx)
+        key=p['id']+':'+action;failures=tx.get('participant_failures',{})
+        # A failed applied-version continuity check must trigger rollback, not
+        # become a warning. Restore itself is idempotent and may lose its reply.
+        degradable=outcome in ('rolled_back','unchanged') or action=='restore'
+        if failures.get(key,0)<PARTICIPANT_RETRIES or not degradable:
+            try:
+                if not self.participant_call(p,action,tx,outcome):
+                    raise ValueError('participant_continuity_failed' if action=='verify' else 'participant_restore_incomplete')
+                warnings=self.state.get('participant_warnings',[])
+                remaining=[x for x in warnings if (x['id'],x['action'])!=(p['id'],action)]
+                if remaining!=warnings:self.save(participant_warnings=remaining)
+                return True
+            except ParticipantIntegrityError:raise
+            except Exception:
+                if not degradable:raise
+                failures={**failures,key:min(failures.get(key,0)+1,PARTICIPANT_RETRIES)}
+                self.transaction_save(tx,participant_failures=failures)
+                if failures[key]<PARTICIPANT_RETRIES:raise
+        self.verify_settled_components(tx)
+        warning={'id':p['id'],'action':action,'attempts':failures[key],
+                 'transaction_id':tx['id'],'outcome':outcome,
+                 'message':'Participant remains degraded after bounded retries; component state and core Instance verified. No successful participant acknowledgment is claimed.'}
+        warnings=[x for x in self.state.get('participant_warnings',[]) if (x['id'],x['action'])!=(p['id'],action)]
+        self.save(participant_warnings=(warnings+[warning])[-32:])
+        return False
     def restore_participants(self,tx,outcome):
         # Persist verification separately: a restored listener can perform real
         # work, so recovery after this boundary MUST NOT undo the release.
         if tx['phase']!='restoring':
             for p in tx['participants']:
-                if p['id'] in tx['attempted'] and not self.participant_call(p,'verify',tx,outcome):raise ValueError('participant_continuity_failed')
+                if p['id'] in tx['attempted']:self.restore_participant(p,'verify',tx,outcome)
             self.transaction_save(tx,phase='restoring',outcome=outcome)
         self.report(drain=False)
         for p in reversed(tx['participants']):
-            if p['id'] not in tx['attempted'] or p['id'] in tx.get('restored',[]):continue
-            if not self.participant_call(p,'restore',tx,outcome):raise ValueError('participant_restore_incomplete')
-            self.transaction_save(tx,restored=tx.get('restored',[])+[p['id']])
-        self.save(transaction=None,state={'applied':'succeeded','rolled_back':'rolled_back','unchanged':'failed'}[outcome])
+            if p['id'] not in tx['attempted'] or p['id'] in tx.get('restored',[])+tx.get('released_degraded',[]):continue
+            field='restored' if self.restore_participant(p,'restore',tx,outcome) else 'released_degraded'
+            self.transaction_save(tx,**{field:tx.get(field,[])+[p['id']]})
+        degraded=any(x['transaction_id']==tx['id'] for x in self.state.get('participant_warnings',[]))
+        self.save(transaction=None,state='degraded' if degraded else {'applied':'succeeded','rolled_back':'rolled_back','unchanged':'failed'}[outcome],
+                  recovery_outcome=outcome,error=None)
         self.report()
     def recover_transaction(self):
         tx=self.state.get('transaction')
-        if not tx:return
+        if not tx:return True
+        if tx.get('next_retry_at_ms',0)>int(time.time()*1000):return False
         plan=read(self.root/'plans'/tx['plan_id']/'plan.json')
         outcome=tx.get('outcome','unchanged')
         if tx['phase']=='cutover':
             self.rollback(plan);outcome='rolled_back'
             self.transaction_save(tx,phase='restoring_checks',outcome=outcome)
-        self.restore_participants(tx,outcome)
+        elif tx['phase']=='preparing':
+            self.transaction_save(tx,phase='restoring_checks',outcome=outcome)
+        elif tx['phase'] not in ('restoring_checks','restoring'):
+            raise ValueError('unknown_transaction_phase')
+        try:self.restore_participants(tx,outcome)
+        except Exception:
+            # A restart between component verification and experience checks
+            # must retain the same rollback behavior as uninterrupted apply.
+            if outcome!='applied' or tx['phase']!='restoring_checks':raise
+            self.transaction_save(tx,phase='cutover')
+            self.rollback(plan)
+            self.transaction_save(tx,phase='restoring_checks',outcome='rolled_back')
+            self.restore_participants(tx,'rolled_back')
+        return True
     def apply(self,plan,policy,agent=False,rollback=False,scheduled=False):
         with self.reporting():return self.transaction_apply(plan,policy,agent,rollback,scheduled)
     def transaction_apply(self,plan,policy,agent=False,rollback=False,scheduled=False):
@@ -809,7 +990,8 @@ class Worker:
             discovery_path = self.root/'plans'/plan['discovery_plan_id']/'plan.json'
             if digest(discovery_path) != plan.get('discovery_plan_sha256'):
                 raise ValueError('scheduled_discovery_changed')
-        if not rollback and not any(p['available'] for p in plan['components']):self.save(state='up_to_date');return
+        if not rollback and not any(p['available'] for p in plan['components']):
+            self.save(state='degraded' if any(p.get('check_error') for p in plan['components']) else 'up_to_date');return
         if plan.get('created_at',0)<self.state.get('enrolled_at',0):raise ValueError('plan_predates_enrollment')
         if plan.get('registration_sha256',self.registration_digest())!=self.registration_digest():raise ValueError('update_enrollment_changed')
         participants=self.selected_participants(plan)
@@ -839,7 +1021,9 @@ class Worker:
         except BaseException:
             # If a restore lost its acknowledgment, listeners may already be
             # active. Retain the verified release and recover restoration only.
-            if tx['phase']=='restoring':self.save(state='recovery_required');raise
+            if self.state.get('transaction') is None:raise
+            if tx['phase']=='restoring' or (tx.get('outcome')!='applied' and tx.get('participant_failures')):
+                self.defer_recovery(tx);raise
             try:
                 if tx.get('outcome')=='applied':
                     self.transaction_save(tx,phase='cutover')
@@ -848,7 +1032,7 @@ class Worker:
                 if self.state['state']=='recovery_required':raise ValueError('component_recovery_required')
                 self.transaction_save(tx,phase='restoring_checks',outcome=outcome)
                 self.restore_participants(tx,outcome)
-            except BaseException:self.save(state='recovery_required')
+            except BaseException:self.defer_recovery(tx)
             raise
     def finish_request(self,identifier):
         # Persist completion before acknowledging it over a connection that may
@@ -954,16 +1138,28 @@ class Worker:
             # set. Report retained state, but admit nothing until the same
             # explicit enrollment finishes its journaled publication.
             self.report();return
+        try:self.maintenance()
+        except OSError:pass  # Best-effort housekeeping must not prevent rollback.
         if self.state.get('transaction'):
             try:
-                self.recover_transaction()
+                if not self.recover_transaction():self.report();return
                 if self.state.get('active_request'):self.finish_request(self.state['active_request'])
             except Exception:
-                self.save(state='recovery_required',error='Update recovery needs attention; connected experiences remain protected.');self.report();return
-        if self.state['state'] in CRITICAL:
+                tx=self.state.get('transaction')
+                if tx:self.defer_recovery(tx)
+                self.report();return
+        # Older helpers could lose their retry path by replacing a critical state
+        # with recovery_required. Retry the retained rollback, never a new apply.
+        if self.state['state'] in CRITICAL or self.state['state']=='recovery_required' and self.state.get('plan_id'):
+            retry=self.state.get('component_recovery') or {}
+            if retry.get('next_retry_at_ms',0)>int(time.time()*1000):self.report();return
             try:self.rollback(read(self.root/'plans'/self.state['plan_id']/'plan.json'))
             except Exception:
-                self.save(state='recovery_required',error='Interrupted update could not recover; inspect the installation.');self.report();return
+                count=retry.get('failures',0)+1
+                delay=RECOVERY_DELAYS[min(count-1,len(RECOVERY_DELAYS)-1)]
+                self.save(state='recovery_required',component_recovery={'failures':count,'next_retry_at_ms':int((time.time()+delay)*1000)},
+                          error='Interrupted component update is retrying rollback with backoff.');self.report();return
+            self.save(component_recovery=None)
             if self.state.get('active_request'):self.finish_request(self.state['active_request'])
         elif self.state.get('active_request') and self.state['state'] in ['succeeded','rolled_back']:
             self.finish_request(self.state['active_request'])
@@ -985,7 +1181,7 @@ class Worker:
             except GitHubRateLimited as e:
                 self.defer_github_check(e,int(time.time()*1000))
             except Exception as e:
-                if self.state['state'] not in ['recovery_required','rolled_back']:self.save(state='failed')
+                if self.state['state'] not in ['recovery_required','rolled_back','degraded','check_failed']:self.save(state='failed')
                 self.save(error=type(e).__name__+': '+str(e)[:160])
             self.finish_request(request['id'])
             return

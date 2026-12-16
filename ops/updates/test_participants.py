@@ -29,7 +29,8 @@ class ParticipantTests(unittest.TestCase):
   with self.assertRaises(TimeoutError):obj.apply(plan,obj.policy)
   self.assertEqual(obj.state['transaction']['phase'],'restoring');self.assertEqual(self.binary.read_bytes(),b'new-binary')
   obj.participant_call=lambda p,a,t,o:events.append((a,o)) or True
-  obj.recover_transaction()
+  with patch.object(w.time,'time',return_value=obj.state['transaction']['next_retry_at_ms']/1000):
+   obj.recover_transaction()
   self.assertEqual(events,[('prepare','unchanged'),('verify','applied'),('restore','applied'),('restore','applied')]);self.assertEqual(self.binary.read_bytes(),b'new-binary')
  def test_failed_continuity_rolls_back_before_restoration(self):
   obj=self.worker();self.participant(obj);plan=self.plan(obj);events=[]

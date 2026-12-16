@@ -177,17 +177,19 @@ def load_worker():
 def write(path, value):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with tempfile.NamedTemporaryFile(dir=path.parent, mode='w', delete=False) as stream:
-        json.dump(value, stream, indent=2)
-        stream.flush()
-        os.fchmod(stream.fileno(), 0o600)
-        os.fsync(stream.fileno())
-        temporary = Path(stream.name)
+    temporary = None
     try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, mode='w', delete=False, encoding='utf-8') as stream:
+            temporary = Path(stream.name)
+            json.dump(value, stream, indent=2)
+            stream.flush()
+            os.fchmod(stream.fileno(), 0o600)
+            os.fsync(stream.fileno())
         os.replace(temporary, path)
         sync_directory(path.parent)
     finally:
-        temporary.unlink(missing_ok=True)
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def sync_directory(path):

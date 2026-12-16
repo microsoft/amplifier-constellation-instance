@@ -121,8 +121,8 @@ def remove_stopped_fixture(path, timeout=10):
         try:
             shutil.rmtree(path)
             return
-        except PermissionError as error:
-            if getattr(error, 'winerror', None) not in (32, 33) or time.monotonic() >= deadline:
+        except OSError as error:
+            if getattr(error, 'winerror', None) not in (5, 32, 33, 145) or time.monotonic() >= deadline:
                 raise
             time.sleep(.1)
 
