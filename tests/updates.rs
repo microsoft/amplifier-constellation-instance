@@ -204,7 +204,14 @@ async fn partial_check_errors_and_degraded_participants_remain_visible_and_check
         "transaction": null,
         "recovery_outcome": "rolled_back"
     });
-    let (code, value) = api(&s, "POST", "updates/report", json!({"status": helper}), true).await;
+    let (code, value) = api(
+        &s,
+        "POST",
+        "updates/report",
+        json!({"status": helper}),
+        true,
+    )
+    .await;
     assert_eq!(code, 200);
     assert_eq!(value["helper"]["components"], helper["components"]);
     assert_eq!(
