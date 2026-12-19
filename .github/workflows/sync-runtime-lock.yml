@@ -1,0 +1,85 @@
+name: Sync native runtime lock
+
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Optional exact Constellation Runtime tag (e.g. v0.15.22); defaults to latest
+        type: string
+        required: false
+        default: ''
+      dry_run:
+        description: Validate incoming Runtime release metadata without pushing a sync branch
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-runtime-lock
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'microsoft/amplifier-constellation-instance' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13'
+      - name: Sync scripts/native-runtime-lock.json from Constellation Runtime
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          args=()
+          if [[ -n "$INPUT_TAG" ]]; then
+            args+=(--tag "$INPUT_TAG")
+          fi
+          if [[ "$INPUT_DRY_RUN" == "true" ]]; then
+            args+=(--dry-run)
+          fi
+          python3 scripts/sync-native-runtime-lock.py "${args[@]}" | tee "$RUNNER_TEMP/sync-result.json"
+
+          status=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["status"])' "$RUNNER_TEMP/sync-result.json")
+          version=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("version",""))' "$RUNNER_TEMP/sync-result.json")
+          prev=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("previousVersion",""))' "$RUNNER_TEMP/sync-result.json")
+
+          if [[ "$status" != "updated" ]]; then
+            echo "### Runtime lock sync: \`$status\` (v$version)" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          branch="sync/runtime-v${version}"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git checkout -b "$branch"
+          git add scripts/native-runtime-lock.json
+          git commit -m "chore(runtime): sync native-runtime-lock.json to v${version}"
+
+          remote_url="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git push --force-with-lease "$remote_url" "HEAD:refs/heads/${branch}"
+
+          {
+            echo "### Runtime lock sync prepared: \`${prev}\` -> \`v${version}\`"
+            echo ""
+            echo "Pushed branch \`${branch}\` with verified 6-platform digests in \`scripts/native-runtime-lock.json\`."
+            echo "Open the PR with your \`gh\` auth:"
+            echo ""
+            echo '```sh'
+            echo "gh pr create --repo ${GITHUB_REPOSITORY} --head ${branch} --base main --title \"chore(runtime): sync native-runtime-lock.json to v${version}\" --body \"Verified sync of scripts/native-runtime-lock.json to Constellation Runtime v${version}.\""
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
