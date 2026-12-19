@@ -120,6 +120,26 @@ class SyncNativeRuntimeLockTests(unittest.TestCase):
         self.assertEqual(exact['tag_name'], 'v0.15.23')
         self.assertEqual(seen_paths, [f'repos/{SYNC.DEFAULT_SOURCE_REPO}/releases/tags/v0.15.23'])
 
+    def test_discover_paginates_to_find_highest_stable_on_page_two(self):
+        page1 = [
+            {'tag_name': f'v0.16.0-rc{i}', 'draft': False, 'prerelease': True, 'assets': []}
+            for i in range(100)
+        ]
+        newest, _ = _fake_release('0.15.24')
+        older, _ = _fake_release('0.15.21')
+        pages = {1: page1, 2: [older, newest]}
+        seen_paths: list[str] = []
+
+        def paged_api(*args):
+            seen_paths.append(args[1])
+            page = int(args[1].split('page=')[-1])
+            return pages.get(page, [])
+
+        chosen = SYNC.discover_release(api=paged_api)
+        self.assertIsNotNone(chosen)
+        self.assertEqual(chosen['tag_name'], 'v0.15.24')
+        self.assertEqual(len(seen_paths), 2)
+
     def test_sync_refuses_downgrade_same_version_drift_and_missing_or_bad_digests(self):
         older, raw_old = _fake_release('0.15.20')
         with tempfile.TemporaryDirectory() as td:
@@ -190,19 +210,26 @@ class SyncNativeRuntimeLockTests(unittest.TestCase):
             subprocess.run(['git', 'add', '.'], cwd=repo, check=True)
             subprocess.run(['git', 'commit', '-m', 'init'], cwd=repo, check=True, stdout=subprocess.DEVNULL)
 
-            # Unrelated staged change must be refused.
+            # Unrelated staged change must be refused BEFORE mutating the lockfile.
+            release, raw_api = _fake_release('0.15.22')
+            original_lock = lock.read_text(encoding='utf-8')
             other.write_text('modified\n', encoding='utf-8')
             subprocess.run(['git', 'add', 'README.md'], cwd=repo, check=True)
-            lock.write_text('{"version": "0.15.22"}\n', encoding='utf-8')
-            with self.assertRaisesRegex(RuntimeError, 'unrelated working tree/index change'):
-                SYNC.open_pr_for_update(lock, version='0.15.22', previous_version='0.15.21')
+            with mock.patch.object(SYNC, 'gh_json', return_value=[release]), \
+                 mock.patch.object(SYNC, 'gh_raw', side_effect=raw_api):
+                with self.assertRaisesRegex(RuntimeError, 'unrelated working tree/index change'):
+                    SYNC.main(['--lock-path', str(lock), '--open-pr'])
+            self.assertEqual(lock.read_text(encoding='utf-8'), original_lock)
 
-            # Existing local branch must not be clobbered.
+            # Existing local branch must not be clobbered and must leave the lockfile untouched.
             subprocess.run(['git', 'reset', 'HEAD', 'README.md'], cwd=repo, check=True, stdout=subprocess.DEVNULL)
             subprocess.run(['git', 'checkout', '--', 'README.md'], cwd=repo, check=True)
             subprocess.run(['git', 'branch', 'sync/runtime-v0.15.22'], cwd=repo, check=True)
-            with self.assertRaisesRegex(RuntimeError, 'already exists'):
-                SYNC.open_pr_for_update(lock, version='0.15.22', previous_version='0.15.21')
+            with mock.patch.object(SYNC, 'gh_json', return_value=[release]), \
+                 mock.patch.object(SYNC, 'gh_raw', side_effect=raw_api):
+                with self.assertRaisesRegex(RuntimeError, 'already exists'):
+                    SYNC.main(['--lock-path', str(lock), '--open-pr'])
+            self.assertEqual(lock.read_text(encoding='utf-8'), original_lock)
 
     def test_workflow_pins_actions_is_idempotent_and_avoids_token_in_url(self):
         wf = (ROOT / '.github/workflows/sync-runtime-lock.yml').read_text(encoding='utf-8')

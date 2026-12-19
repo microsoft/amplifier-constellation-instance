@@ -92,20 +92,23 @@ def discover_release(source_repo: str = DEFAULT_SOURCE_REPO, tag: str | None = N
         if rel.get('tag_name') != canonical_tag or rel.get('draft') is not False or rel.get('prerelease') is not False:
             raise ValueError(f'Expected published stable release for {canonical_tag}')
         return rel
-    releases = api('api', f'repos/{source_repo}/releases?per_page=20')
-    if not isinstance(releases, list):
-        raise ValueError('Unexpected releases response from GitHub API')
-    candidates = [
-        rel
-        for rel in releases
-        if (
-            isinstance(rel, dict)
-            and isinstance(rel.get('tag_name'), str)
-            and TAG_RE.fullmatch(rel['tag_name'])
-            and rel.get('draft') is False
-            and rel.get('prerelease') is False
-        )
-    ]
+    candidates: list[dict] = []
+    per_page = 100
+    for page in range(1, 21):
+        releases = api('api', f'repos/{source_repo}/releases?per_page={per_page}&page={page}')
+        if not isinstance(releases, list):
+            raise ValueError('Unexpected releases response from GitHub API')
+        for rel in releases:
+            if (
+                isinstance(rel, dict)
+                and isinstance(rel.get('tag_name'), str)
+                and TAG_RE.fullmatch(rel['tag_name'])
+                and rel.get('draft') is False
+                and rel.get('prerelease') is False
+            ):
+                candidates.append(rel)
+        if len(releases) < per_page:
+            break
     if not candidates:
         return None
     return max(candidates, key=lambda rel: parse_semver(rel['tag_name']))
@@ -196,11 +199,13 @@ def build_lock_from_release(
 
 def _atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    mode = path.stat().st_mode & 0o777 if path.exists() else 0o644
     tmp_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
             mode='w',
             encoding='utf-8',
+            newline='\n',
             dir=path.parent,
             prefix=f'.{path.name}.',
             suffix='.tmp',
@@ -210,6 +215,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
+        os.chmod(tmp_path, mode)
         os.replace(tmp_path, path)
     except BaseException:
         if tmp_path is not None:
@@ -224,6 +230,7 @@ def sync_lock(
     tag: str | None = None,
     dry_run: bool = False,
     allow_same_version_drift: bool = False,
+    before_write=None,
     api=None,
     raw_api=None,
 ) -> dict:
@@ -269,6 +276,9 @@ def sync_lock(
             'lockPath': str(lock_path),
         }
 
+    if before_write is not None:
+        before_write(desired['version'])
+
     _atomic_write_text(lock_path, desired_text)
     return {
         'status': 'updated',
@@ -278,7 +288,8 @@ def sync_lock(
     }
 
 
-def open_pr_for_update(lock_path: Path, *, version: str, previous_version: str | None) -> dict:
+def preflight_open_pr(lock_path: Path, *, version: str) -> tuple[Path, str, str]:
+    """Validate git working tree/index and branch availability BEFORE mutating the lockfile."""
     repo_root = lock_path.resolve().parents[1]
     lock_rel = lock_path.resolve().relative_to(repo_root).as_posix()
     branch = f'sync/runtime-v{version}'
@@ -304,6 +315,11 @@ def open_pr_for_update(lock_path: Path, *, version: str, previous_version: str |
     )
     if exists.returncode == 0:
         raise RuntimeError(f'Local branch {branch!r} already exists; refusing to overwrite it')
+    return repo_root, lock_rel, branch
+
+
+def open_pr_for_update(lock_path: Path, *, version: str, previous_version: str | None) -> dict:
+    repo_root, lock_rel, branch = preflight_open_pr(lock_path, version=version)
 
     subprocess.run(['git', 'checkout', '-b', branch], cwd=repo_root, check=True)
     subprocess.run(['git', 'add', '--', lock_rel], cwd=repo_root, check=True)
@@ -349,12 +365,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.check and args.open_pr:
         parser.error('--check cannot be combined with --open-pr')
 
+    before_write = (
+        (lambda ver: preflight_open_pr(args.lock_path, version=ver))
+        if (args.open_pr and not args.dry_run)
+        else None
+    )
+
     result = sync_lock(
         args.lock_path,
         source_repo=args.source_repo,
         tag=args.tag.strip() or None,
         dry_run=args.dry_run or args.check,
         allow_same_version_drift=args.allow_same_version_drift,
+        before_write=before_write,
     )
     if args.check:
         if result.get('status') == 'dry_run_update_available':
