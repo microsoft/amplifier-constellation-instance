@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Optional exact Constellation Runtime tag (e.g. v0.15.22); defaults to latest
+        description: Optional exact Constellation Runtime tag (e.g. v0.15.22); defaults to highest stable
         type: string
         required: false
         default: ''
@@ -64,14 +64,37 @@ jobs:
           fi
 
           branch="sync/runtime-v${version}"
+          auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+          export GIT_CONFIG_VALUE_0="$auth_header"
+
+          # Repeated scheduled runs before the bump PR merges must be idempotent:
+          # exit cleanly when the branch already carries the exact verified lockfile,
+          # and fail loud if an existing branch has unexpected contents.
+          if git fetch --quiet --depth 1 origin "refs/heads/${branch}" 2>/dev/null; then
+            if git diff --quiet FETCH_HEAD -- scripts/native-runtime-lock.json; then
+              {
+                echo "### Runtime lock sync already prepared on \`${branch}\` (\`${prev}\` -> \`v${version}\`)"
+                echo ""
+                echo "Open the PR with your \`gh\` auth:"
+                echo ""
+                echo '```sh'
+                echo "gh pr create --repo ${GITHUB_REPOSITORY} --head ${branch} --base main --title \"chore(runtime): sync native-runtime-lock.json to v${version}\" --body \"Verified sync of scripts/native-runtime-lock.json to Constellation Runtime v${version}.\""
+                echo '```'
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "::error::Branch ${branch} already exists with different scripts/native-runtime-lock.json contents"
+            exit 1
+          fi
+
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git checkout -b "$branch"
-          git add scripts/native-runtime-lock.json
-          git commit -m "chore(runtime): sync native-runtime-lock.json to v${version}"
-
-          remote_url="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          git push --force-with-lease "$remote_url" "HEAD:refs/heads/${branch}"
+          git add -- scripts/native-runtime-lock.json
+          git commit --only -m "chore(runtime): sync native-runtime-lock.json to v${version}" -- scripts/native-runtime-lock.json
+          git push origin "HEAD:refs/heads/${branch}"
 
           {
             echo "### Runtime lock sync prepared: \`${prev}\` -> \`v${version}\`"

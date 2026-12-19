@@ -3,18 +3,21 @@
 
 Pulls public release metadata (`agent-runtime-<ver>-<platform>.{tar.gz,zip}.json`
 and `SHA256SUMS`) from `microsoft/amplifier-constellation-runtime` via `gh api`,
-cross-verifies every digest against GitHub Release asset digests and `SHA256SUMS`,
-enforces monotonic SemVer progression, and updates `scripts/native-runtime-lock.json`.
+cross-verifies every digest fail-closed against GitHub Release asset digests and
+`SHA256SUMS`, enforces monotonic SemVer progression without silent same-version
+drift, and atomically updates `scripts/native-runtime-lock.json`.
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 
 
 DEFAULT_SOURCE_REPO = 'microsoft/amplifier-constellation-runtime'
@@ -31,11 +34,18 @@ TAG_RE = re.compile(r'^v([0-9]+)\.([0-9]+)\.([0-9]+)$')
 SHA256_RE = re.compile(r'^[0-9a-f]{64}$')
 
 
-def parse_semver(value: str) -> tuple[int, int, int]:
-    tag = value if value.startswith('v') else f'v{value}'
-    match = TAG_RE.fullmatch(tag)
-    if not match:
+def normalize_tag(value: str) -> str:
+    raw = value.strip()
+    tag = raw if raw.startswith('v') else f'v{raw}'
+    if not TAG_RE.fullmatch(tag):
         raise ValueError(f'Expected stable SemVer (e.g. 0.15.21 or v0.15.21), got {value!r}')
+    return tag
+
+
+def parse_semver(value: str) -> tuple[int, int, int]:
+    tag = normalize_tag(value)
+    match = TAG_RE.fullmatch(tag)
+    assert match is not None
     return int(match.group(1)), int(match.group(2)), int(match.group(3))
 
 
@@ -47,12 +57,15 @@ def gh_json(*args: str):
     return json.loads(gh_raw(*args).decode('utf-8'))
 
 
-def _verify_asset_digest(data: bytes, asset: dict, label: str) -> None:
+def _require_sha256_digest(asset: dict, label: str) -> str:
     expected = asset.get('digest')
-    if expected is None:
-        return
     if not isinstance(expected, str) or not expected.startswith('sha256:') or not SHA256_RE.fullmatch(expected[7:]):
-        raise ValueError(f'{label}: malformed GitHub asset digest {expected!r}')
+        raise ValueError(f'{label}: missing or malformed GitHub asset digest {expected!r}')
+    return expected
+
+
+def _verify_asset_digest(data: bytes, asset: dict, label: str) -> None:
+    expected = _require_sha256_digest(asset, label)
     actual = 'sha256:' + hashlib.sha256(data).hexdigest()
     if actual != expected:
         raise ValueError(f'{label}: SHA-256 digest mismatch ({actual} != {expected})')
@@ -71,37 +84,44 @@ def _parse_sha256sums(raw: bytes) -> dict[str, str]:
     return sums
 
 
-def discover_release(source_repo: str = DEFAULT_SOURCE_REPO, tag: str | None = None, *, api=gh_json) -> dict | None:
+def discover_release(source_repo: str = DEFAULT_SOURCE_REPO, tag: str | None = None, *, api=None) -> dict | None:
+    api = gh_json if api is None else api
     if tag:
-        parse_semver(tag)
-        rel = api('api', f'repos/{source_repo}/releases/tags/{tag}')
-        if rel.get('tag_name') != tag or rel.get('draft') is not False or rel.get('prerelease') is not False:
-            raise ValueError(f'Expected published stable release for {tag}')
+        canonical_tag = normalize_tag(tag)
+        rel = api('api', f'repos/{source_repo}/releases/tags/{canonical_tag}')
+        if rel.get('tag_name') != canonical_tag or rel.get('draft') is not False or rel.get('prerelease') is not False:
+            raise ValueError(f'Expected published stable release for {canonical_tag}')
         return rel
     releases = api('api', f'repos/{source_repo}/releases?per_page=20')
     if not isinstance(releases, list):
         raise ValueError('Unexpected releases response from GitHub API')
-    for rel in releases:
+    candidates = [
+        rel
+        for rel in releases
         if (
             isinstance(rel, dict)
             and isinstance(rel.get('tag_name'), str)
             and TAG_RE.fullmatch(rel['tag_name'])
             and rel.get('draft') is False
             and rel.get('prerelease') is False
-        ):
-            return rel
-    return None
+        )
+    ]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda rel: parse_semver(rel['tag_name']))
 
 
 def build_lock_from_release(
     release: dict,
     *,
     source_repo: str = DEFAULT_SOURCE_REPO,
-    raw_api=gh_raw,
+    raw_api=None,
 ) -> dict:
     """Download and cross-verify all 6 Runtime platform metadata files into the lock schema."""
+    raw_api = gh_raw if raw_api is None else raw_api
     tag = str(release.get('tag_name') or '')
-    parse_semver(tag)
+    if not TAG_RE.fullmatch(tag):
+        raise ValueError(f'Expected release tag vX.Y.Z, got {tag!r}')
     ver = tag[1:]
     if release.get('draft') is not False or release.get('prerelease') is not False:
         raise ValueError(f'Refusing draft or prerelease {tag}')
@@ -156,8 +176,8 @@ def build_lock_from_release(
 
         if sums.get(archive_name) != asset_sha:
             raise ValueError(f'{archive_name}: SHA256SUMS disagrees with {meta_name}')
-        gh_digest = archive_asset.get('digest')
-        if gh_digest is not None and gh_digest != f'sha256:{asset_sha}':
+        gh_digest = _require_sha256_digest(archive_asset, archive_name)
+        if gh_digest != f'sha256:{asset_sha}':
             raise ValueError(f'{archive_name}: GitHub release asset digest disagrees with {meta_name}')
 
         locked_assets.append({
@@ -174,14 +194,38 @@ def build_lock_from_release(
     }
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode='w',
+            encoding='utf-8',
+            dir=path.parent,
+            prefix=f'.{path.name}.',
+            suffix='.tmp',
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def sync_lock(
     lock_path: Path = DEFAULT_LOCK_PATH,
     *,
     source_repo: str = DEFAULT_SOURCE_REPO,
     tag: str | None = None,
     dry_run: bool = False,
-    api=gh_json,
-    raw_api=gh_raw,
+    allow_same_version_drift: bool = False,
+    api=None,
+    raw_api=None,
 ) -> dict:
     release = discover_release(source_repo, tag=tag, api=api)
     if release is None:
@@ -197,9 +241,16 @@ def sync_lock(
         current_data = json.loads(current_text)
         current_version = current_data.get('version')
         if current_version:
-            if parse_semver(desired['version']) < parse_semver(current_version):
+            desired_sv = parse_semver(desired['version'])
+            current_sv = parse_semver(current_version)
+            if desired_sv < current_sv:
                 raise ValueError(
                     f"Refusing downgrade from {current_version} to {desired['version']}"
+                )
+            if desired_sv == current_sv and current_text != desired_text and not allow_same_version_drift:
+                raise ValueError(
+                    f"Refusing same-version digest drift for {current_version} "
+                    f"(pass --allow-same-version-drift only after investigating republished assets)"
                 )
 
     if current_text == desired_text:
@@ -218,7 +269,7 @@ def sync_lock(
             'lockPath': str(lock_path),
         }
 
-    lock_path.write_text(desired_text, encoding='utf-8')
+    _atomic_write_text(lock_path, desired_text)
     return {
         'status': 'updated',
         'version': desired['version'],
@@ -229,20 +280,44 @@ def sync_lock(
 
 def open_pr_for_update(lock_path: Path, *, version: str, previous_version: str | None) -> dict:
     repo_root = lock_path.resolve().parents[1]
+    lock_rel = lock_path.resolve().relative_to(repo_root).as_posix()
     branch = f'sync/runtime-v{version}'
-    subprocess.run(['git', 'checkout', '-B', branch], cwd=repo_root, check=True)
-    subprocess.run(['git', 'add', str(lock_path.relative_to(repo_root))], cwd=repo_root, check=True)
+
+    # Refuse to sweep unrelated staged or modified files into the sync PR.
+    porcelain = subprocess.check_output(
+        ['git', 'status', '--porcelain', '--untracked-files=no'],
+        cwd=repo_root,
+        text=True,
+    )
+    for line in porcelain.splitlines():
+        if not line:
+            continue
+        changed_path = line[3:].split(' -> ')[-1].strip()
+        if changed_path != lock_rel:
+            raise RuntimeError(
+                f'Refusing --open-pr with unrelated working tree/index change: {changed_path!r}'
+            )
+
+    exists = subprocess.run(
+        ['git', 'show-ref', '--verify', '--quiet', f'refs/heads/{branch}'],
+        cwd=repo_root,
+    )
+    if exists.returncode == 0:
+        raise RuntimeError(f'Local branch {branch!r} already exists; refusing to overwrite it')
+
+    subprocess.run(['git', 'checkout', '-b', branch], cwd=repo_root, check=True)
+    subprocess.run(['git', 'add', '--', lock_rel], cwd=repo_root, check=True)
     subprocess.run(
-        ['git', 'commit', '-m', f'chore(runtime): sync native-runtime-lock.json to v{version}'],
+        ['git', 'commit', '--only', '-m', f'chore(runtime): sync native-runtime-lock.json to v{version}', '--', lock_rel],
         cwd=repo_root,
         check=True,
     )
-    subprocess.run(['git', 'push', '-u', 'origin', branch], cwd=repo_root, check=True)
+    subprocess.run(['git', 'push', '-u', 'origin', f'HEAD:refs/heads/{branch}'], cwd=repo_root, check=True)
     title = f'chore(runtime): sync native-runtime-lock.json to v{version}'
     body = (
         f'Automated sync of `scripts/native-runtime-lock.json` from '
         f'`{previous_version or "none"}` to Constellation Runtime `v{version}` '
-        f'(all 6 platform metadata JSON files verified against `SHA256SUMS` and GitHub Release digests).'
+        f'(all 6 platform metadata JSON files verified fail-closed against `SHA256SUMS` and GitHub Release digests).'
     )
     pr_url = subprocess.check_output(
         ['gh', 'pr', 'create', '--draft', '--head', branch, '--base', 'main', '--title', title, '--body', body],
@@ -254,19 +329,41 @@ def open_pr_for_update(lock_path: Path, *, version: str, previous_version: str |
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--tag', default='', help='Optional exact Runtime tag (e.g. v0.15.22); defaults to latest')
+    parser.add_argument('--tag', default='', help='Optional exact Runtime tag (e.g. v0.15.22); defaults to highest stable')
     parser.add_argument('--source-repo', default=DEFAULT_SOURCE_REPO)
     parser.add_argument('--lock-path', type=Path, default=DEFAULT_LOCK_PATH)
-    parser.add_argument('--dry-run', action='store_true')
-    parser.add_argument('--open-pr', action='store_true', help='Commit to sync/runtime-v<ver>, push, and open draft PR')
+    parser.add_argument('--dry-run', action='store_true', help='Validate incoming release without writing lockfile')
+    parser.add_argument(
+        '--check',
+        action='store_true',
+        help='Non-mutating drift check: exit 0 if up to date, 2 if update available, 1 if no release',
+    )
+    parser.add_argument(
+        '--allow-same-version-drift',
+        action='store_true',
+        help='Explicitly allow updating digests when the Runtime version string is unchanged',
+    )
+    parser.add_argument('--open-pr', action='store_true', help='Commit lockfile to sync/runtime-v<ver>, push, and open draft PR')
     args = parser.parse_args(argv)
+
+    if args.check and args.open_pr:
+        parser.error('--check cannot be combined with --open-pr')
 
     result = sync_lock(
         args.lock_path,
         source_repo=args.source_repo,
         tag=args.tag.strip() or None,
-        dry_run=args.dry_run,
+        dry_run=args.dry_run or args.check,
+        allow_same_version_drift=args.allow_same_version_drift,
     )
+    if args.check:
+        if result.get('status') == 'dry_run_update_available':
+            result['status'] = 'update_available'
+            print(json.dumps(result, indent=2))
+            return 2
+        print(json.dumps(result, indent=2))
+        return 0 if result.get('status') == 'up_to_date' else 1
+
     if args.open_pr and result.get('status') == 'updated':
         result.update(open_pr_for_update(args.lock_path, version=result['version'], previous_version=result.get('previousVersion')))
     print(json.dumps(result, indent=2))
