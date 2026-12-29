@@ -83,13 +83,15 @@ class Provider:
         p=module('provision_engine',Path(__file__).with_name('provision-backend.py'))
         codex=w.http_json('https://registry.npmjs.org/@openai%2Fcodex/latest')
         acp=w.http_json('https://registry.npmjs.org/@agentclientprotocol%2Fcodex-acp/latest')
-        key=p.platform_key();old=w.read(self.current()[2]/'runtime.json')
+        key=p.platform_key();old_folder=self.current()[2];old=w.read(old_folder/'runtime.json')
         cv,av=codex['version'],acp['version'];nv=old['node_version']
         node_releases=w.http_json('https://nodejs.org/dist/index.json')
         same_major=[r['version'].removeprefix('v') for r in node_releases if r['version'].startswith('v'+nv.split('.')[0]+'.') and r.get('lts')]
         if same_major:nv=max([nv,*same_major],key=w.version)
         if any(not re.fullmatch(r'\d+\.\d+\.\d+',v) for v in (cv,av,nv)):raise ValueError('stable_engine_release_required')
-        if w.version(cv)<=w.version(old['codex_version']) and w.version(av)<=w.version(old['acp_version']) and w.version(nv)<=w.version(old['node_version']):return None
+        old_bundle=old.get('bundle') if isinstance(old,dict) else None
+        missing_node=bool(old_bundle) and p.missing_node_only_runtime(old_folder,{'bundle':old_bundle},allow_update_marker=old_folder.name.startswith('update-codex-'))
+        if not missing_node and w.version(cv)<=w.version(old['codex_version']) and w.version(av)<=w.version(old['acp_version']) and w.version(nv)<=w.version(old['node_version']):return None
         if w.version(cv)<w.version(old['codex_version']) or w.version(av)<w.version(old['acp_version']):raise ValueError('engine_downgrade_refused')
         package=w.http_json('https://registry.npmjs.org/@openai%2Fcodex/'+cv+'-'+key)
         node_name='node-v'+nv+'-'+key.replace('win32','win')+('.zip' if os.name=='nt' else '.tar.gz')

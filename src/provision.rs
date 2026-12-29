@@ -18,7 +18,7 @@ use tokio::{
 
 const LOCK: &str = include_str!("../scripts/backend-lock.json");
 const INSTALLER: &str = include_str!("../scripts/provision-backend.py");
-const BUNDLE: &str = "codex-0.165.0-acp-2.5.0-node-22.23.2";
+const BUNDLE: &str = "codex-0.165.0-acp-2.5.0-node-22.24.0";
 const LOGIN_SECONDS: u64 = 15 * 60;
 
 /// Downloads only the lock's checksummed packages. Caller applies the returned
@@ -127,6 +127,10 @@ fn configured_bundle(config: &InstanceConfig) -> Option<&str> {
             .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'.'))
     .then_some(bundle)
 }
+fn runtime_for(home: &Path, config: &InstanceConfig) -> PathBuf {
+    let bundle = configured_bundle(config).unwrap_or(BUNDLE);
+    home.join("backend/runtime").join(bundle)
+}
 fn runtime(home: &Path) -> PathBuf {
     let config = std::fs::read(home.join("config.json"))
         .ok()
@@ -153,10 +157,21 @@ fn runtime_files() -> Vec<String> {
         "runtime.json".into(),
     ]
 }
+fn installed_at(root: &Path) -> bool {
+    runtime_files().iter().all(|name| root.join(name).is_file())
+}
+fn missing_node_only(root: &Path) -> bool {
+    let files = runtime_files();
+    let Some((node, others)) = files.split_first() else {
+        return false;
+    };
+    let node_path = root.join(node);
+    !node_path.exists()
+        && !node_path.is_symlink()
+        && others.iter().all(|name| root.join(name).is_file())
+}
 fn installed(home: &Path) -> bool {
-    runtime_files()
-        .iter()
-        .all(|name| runtime(home).join(name).is_file())
+    installed_at(&runtime(home))
 }
 fn account_present(home: &Path) -> bool {
     let path = home.join("backend/provider/auth.json");
@@ -291,8 +306,10 @@ pub fn status(home: &Path, config: &InstanceConfig) -> Value {
         return status;
     }
     let is_default = configured_default(config);
-    let installed = installed(home);
-    let versions = std::fs::read(runtime(home).join("runtime.json"))
+    let root = runtime_for(home, config);
+    let installed = installed_at(&root);
+    let missing_node = is_default && !installed && missing_node_only(&root);
+    let versions = std::fs::read(root.join("runtime.json"))
         .ok()
         .and_then(|v| serde_json::from_slice::<Value>(&v).ok())
         .unwrap_or_else(|| serde_json::from_str(LOCK).unwrap());
@@ -314,6 +331,9 @@ pub fn status(home: &Path, config: &InstanceConfig) -> Value {
         "needs_account"
     };
     let problem = match state {
+        "missing_runtime" if missing_node => Some(
+            "The bundled Node.js executable is missing from this runtime (it may have been removed by an enterprise Node.js compliance update). Reinstall with `backend install --engine codex` or update the runtime to restore it.",
+        ),
         "missing_runtime" => {
             Some("The default agent runtime has not been installed and configured.")
         }
@@ -827,7 +847,7 @@ mod tests {
         }
         write_private(
             &runtime(dir.path()).join("runtime.json"),
-            br#"{"codex_version":"0.167.0","acp_version":"2.5.0","node_version":"22.23.2"}"#,
+            br#"{"codex_version":"0.167.0","acp_version":"2.5.0","node_version":"22.24.0"}"#,
         )
         .unwrap();
         let observed = status(dir.path(), &config);
@@ -838,5 +858,60 @@ mod tests {
         config.backend.as_mut().unwrap().command =
             "${AGENT_HOME}/backend/runtime/unrelated/node/bin/node".into();
         assert!(!configured_default(&config));
+    }
+
+    #[test]
+    fn bundled_lock_identifier_matches_constant() {
+        let lock: Value = serde_json::from_str(LOCK).unwrap();
+        assert_eq!(lock["bundle"].as_str(), Some(BUNDLE));
+        assert_eq!(lock["node_version"].as_str(), Some("22.24.0"));
+    }
+
+    #[test]
+    fn status_reports_missing_bundled_node_and_preserves_install_action() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = InstanceConfig::blank("test".into(), "owner".into());
+        config.backend = Some(BackendConfig {
+            command: format!(
+                "${{AGENT_HOME}}/backend/runtime/{BUNDLE}/{}",
+                runtime_files()[0]
+            ),
+            args: vec![],
+            env: Default::default(),
+            secret_env: Default::default(),
+            working_directory: "${AGENT_HOME}/workspace".into(),
+            allowed_working_roots: vec![],
+        });
+        // Absent runtime keeps the generic missing_runtime message.
+        let absent = status(dir.path(), &config);
+        assert_eq!(absent["status"], "missing_runtime");
+        assert_eq!(
+            absent["problem"],
+            "The default agent runtime has not been installed and configured."
+        );
+        assert_eq!(absent["actions"], json!(["install"]));
+
+        // Install all runtime files, then remove only node/bin/node(.exe).
+        for file in runtime_files() {
+            let path = runtime_for(dir.path(), &config).join(file);
+            private_dir(path.parent().unwrap()).unwrap();
+            write_private(&path, b"fixture").unwrap();
+        }
+        write_private(
+            &runtime_for(dir.path(), &config).join("runtime.json"),
+            br#"{"codex_version":"0.165.0","acp_version":"2.5.0","node_version":"22.24.0"}"#,
+        )
+        .unwrap();
+        std::fs::remove_file(runtime_for(dir.path(), &config).join(&runtime_files()[0])).unwrap();
+
+        let missing_node = status(dir.path(), &config);
+        assert_eq!(missing_node["kind"], "codex");
+        assert_eq!(missing_node["installed"], false);
+        assert_eq!(missing_node["status"], "missing_runtime");
+        assert_eq!(missing_node["node_version"], "22.24.0");
+        assert_eq!(missing_node["actions"], json!(["install"]));
+        let problem = missing_node["problem"].as_str().unwrap();
+        assert!(problem.contains("Node.js"));
+        assert!(problem.contains("backend install --engine codex"));
     }
 }
