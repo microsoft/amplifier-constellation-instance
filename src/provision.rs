@@ -332,7 +332,7 @@ pub fn status(home: &Path, config: &InstanceConfig) -> Value {
     };
     let problem = match state {
         "missing_runtime" if missing_node => Some(
-            "The bundled Node.js executable is missing from this runtime (it may have been removed by an enterprise Node.js compliance update). Reinstall or update the runtime to restore it.",
+            "The bundled Node.js executable is missing from this runtime (it may have been removed by an enterprise Node.js compliance update). Reinstall with `backend install --engine codex` or update the runtime to restore it.",
         ),
         "missing_runtime" => {
             Some("The default agent runtime has not been installed and configured.")
@@ -912,6 +912,6 @@ mod tests {
         assert_eq!(missing_node["actions"], json!(["install"]));
         let problem = missing_node["problem"].as_str().unwrap();
         assert!(problem.contains("Node.js"));
-        assert!(problem.contains("Reinstall or update"));
+        assert!(problem.contains("backend install --engine codex"));
     }
 }

@@ -267,22 +267,122 @@ class ProvisioningTests(unittest.TestCase):
                 download_mock.assert_not_called()
             extra.unlink()
 
-            # An unexpected file under node/ or acp/ also fails closed.
-            extra_node = runtime / "node/bin/extra"
-            extra_node.write_text("extra")
-            self.assertFalse(provision.missing_node_only_runtime(runtime, lock))
-            extra_node.unlink()
+            # An unexpected file under node/, acp/, or codex/bin/ also fails closed.
+            for extra_rel in ("node/bin/extra", "acp/extra.js", "codex/bin/extra"):
+                extra_file = runtime / extra_rel
+                extra_file.write_text("extra")
+                self.assertFalse(provision.missing_node_only_runtime(runtime, lock), extra_rel)
+                extra_file.unlink()
 
-            extra_acp = runtime / "acp/extra.js"
-            extra_acp.write_text("extra")
-            self.assertFalse(provision.missing_node_only_runtime(runtime, lock))
-            extra_acp.unlink()
+            # Unexpected directories at top level or under node/, acp/, or codex/bin/ fail closed.
+            for extra_dir_rel in ("extra-top", "node/extra-dir", "acp/extra-dir", "codex/bin/extra-dir"):
+                extra_dir = runtime / extra_dir_rel
+                extra_dir.mkdir()
+                self.assertFalse(provision.missing_node_only_runtime(runtime, lock), extra_dir_rel)
+                extra_dir.rmdir()
+
+            # Absent runtime returns False without error.
+            self.assertFalse(provision.missing_node_only_runtime(runtime.parent / "absent-bundle", lock))
+
+            # Stray engine-update.json in a non-update-codex-* folder fails closed even when allow_update_marker=True.
+            stray_marker = runtime / "engine-update.json"
+            stray_marker.write_text(json.dumps({"kind": "codex", "engine": "codex", "bundle": lock["bundle"]}))
+            self.assertFalse(provision.missing_node_only_runtime(runtime, lock, allow_update_marker=False))
+            self.assertFalse(provision.missing_node_only_runtime(runtime, lock, allow_update_marker=True))
+            stray_marker.unlink()
+
+            # Updater-managed update-codex-* directory validates engine-update.json strictly.
+            updater_runtime = runtime.parent / ("update-" + lock["bundle"] + "-abcd1234")
+            runtime.rename(updater_runtime)
+            update_marker = updater_runtime / "engine-update.json"
+            update_marker.write_text(json.dumps({"kind": "codex", "version": lock["bundle"]}))
+            self.assertFalse(provision.missing_node_only_runtime(updater_runtime, lock, allow_update_marker=False))
+            self.assertTrue(provision.missing_node_only_runtime(updater_runtime, lock, allow_update_marker=True))
+            update_marker.write_text(json.dumps({"engine": "codex", "bundle": lock["bundle"]}))
+            self.assertTrue(provision.missing_node_only_runtime(updater_runtime, lock, allow_update_marker=True))
+            for bad_payload in (
+                "{not-json",
+                "[]",
+                json.dumps({"bundle": "other-bundle"}),
+                json.dumps({"version": "other-bundle"}),
+                json.dumps({"engine": "claude"}),
+                json.dumps({"kind": "claude"}),
+            ):
+                update_marker.write_text(bad_payload)
+                self.assertFalse(provision.missing_node_only_runtime(updater_runtime, lock, allow_update_marker=True), bad_payload)
+            update_marker.unlink()
+            update_marker.mkdir()
+            self.assertFalse(provision.missing_node_only_runtime(updater_runtime, lock, allow_update_marker=True))
+            update_marker.rmdir()
+            if os.name != "nt":
+                update_marker.symlink_to(updater_runtime / "runtime.json")
+                self.assertFalse(provision.missing_node_only_runtime(updater_runtime, lock, allow_update_marker=True))
+                update_marker.unlink()
+            updater_runtime.rename(runtime)
 
             if os.name != "nt":
                 link = runtime / "codex/bin/link"
                 link.symlink_to(codex_path)
                 self.assertFalse(provision.missing_node_only_runtime(runtime, lock))
                 link.unlink()
+
+                dir_link = runtime / "codex/link-dir"
+                dir_link.symlink_to(runtime / "codex/bin")
+                self.assertFalse(provision.missing_node_only_runtime(runtime, lock))
+                dir_link.unlink()
+
+    def test_repair_swap_rollback_and_preserved_backup(self):
+        lock = json.loads((ROOT / "scripts/backend-lock.json").read_text())
+        key = provision.platform_key()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            home = root / "instance"
+            home.mkdir()
+            (home / "config.json").write_text("{}")
+            archives = self._build_fixture_archives(root, lock, key)
+
+            self._run_provision_with_fixtures(home, lock, archives)
+            runtime = home / "backend/runtime" / lock["bundle"]
+            node_path = provision.runtime_paths(runtime)[0]
+            node_path.unlink()
+
+            # If swap-in fails and rollback succeeds, original incomplete runtime is restored cleanly.
+            real_replace = Path.replace
+            calls = []
+
+            def fail_swap_allow_rollback(self_path, target):
+                calls.append((self_path, target))
+                if self_path.name == "build" and target == runtime:
+                    raise OSError("simulated swap failure")
+                return real_replace(self_path, target)
+
+            with mock.patch.object(Path, "replace", fail_swap_allow_rollback):
+                with self.assertRaisesRegex(OSError, "simulated swap failure"):
+                    self._run_provision_with_fixtures(home, lock, archives)
+            self.assertEqual(len(calls), 3)
+            self.assertTrue(runtime.is_dir())
+            self.assertFalse(node_path.exists())
+            self.assertEqual([p.name for p in runtime.parent.iterdir()], [lock["bundle"]])
+
+            # If BOTH swap-in and rollback fail, backup is preserved outside scratch and clean install still recovers.
+            def fail_swap_and_rollback(self_path, target):
+                if target == runtime:
+                    raise OSError("simulated target lock failure")
+                return real_replace(self_path, target)
+
+            with mock.patch.object(Path, "replace", fail_swap_and_rollback):
+                with self.assertRaisesRegex(RuntimeError, "previous runtime preserved at"):
+                    self._run_provision_with_fixtures(home, lock, archives)
+            self.assertFalse(runtime.exists())
+            backups = [p for p in runtime.parent.iterdir() if p.name.startswith(f".{runtime.name}.backup-")]
+            self.assertEqual(len(backups), 1)
+            self.assertTrue((backups[0] / "runtime.json").is_file())
+            self.assertEqual([p for p in runtime.parent.iterdir() if p.name.startswith(".provision-")], [])
+
+            # Subsequent clean install succeeds immediately while runtime is absent.
+            recovered = self._run_provision_with_fixtures(home, lock, archives)
+            self.assertTrue(recovered["installed"])
+            self.assertEqual(node_path.read_bytes(), b"node-fixture-binary")
 
     def test_windows_zip_extraction_and_platform_detection(self):
         with tempfile.TemporaryDirectory() as temporary:

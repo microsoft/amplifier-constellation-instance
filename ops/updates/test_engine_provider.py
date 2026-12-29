@@ -156,9 +156,16 @@ class CodexEngineTests(unittest.TestCase):
 
  def test_codex_same_version_repairs_missing_node_only_and_refuses_tampered_bundle(self):
   (self.old/('node/bin/node'+self.suffix)).unlink()
-  # Simulate an already-updated folder containing engine-update.json on the latest version.
-  e.w.write(self.old/'engine-update.json',{'kind':'codex','version':self.bundle})
   fake_http_json,fake_urlopen=self._mock_upstream('0.165.0','2.5.0','22.23.2')
+  # A stray engine-update.json in a non-update-codex-* directory must be rejected.
+  stray_marker=self.old/'engine-update.json'
+  e.w.write(stray_marker,{'kind':'codex','version':self.bundle})
+  with patch.object(e,'module',return_value=self.provision),patch.object(e.w,'http_json',side_effect=fake_http_json),patch.object(e.urllib.request,'urlopen',side_effect=fake_urlopen),patch.object(self.p,'stage') as stage:
+   self.assertFalse(self.p.plan()['available'])
+   stage.assert_not_called()
+  stray_marker.unlink()
+
+  # Clean ordinary bundle with missing Node repairs and switches into a real update-codex-* directory.
   with patch.object(e,'module',return_value=self.provision),patch.object(e.w,'http_json',side_effect=fake_http_json),patch.object(e.urllib.request,'urlopen',side_effect=fake_urlopen),patch.object(self.p,'stage',side_effect=self._stage_release):
    plan=self.p.plan()
   self.assertTrue(plan['available'])
@@ -166,14 +173,45 @@ class CodexEngineTests(unittest.TestCase):
   plan_file=self.root/'plan-repair.json';e.w.write(plan_file,{'id':'12345678-1234-1234-1234-123456789013','plan':plan})
   with patch.dict(os.environ,CONSTELLATION_UPDATE_PLAN=str(plan_file)):
    self.assertTrue(self.p.apply()['healthy'])
+  updated_folder=self.p.current()[2]
+  self.assertTrue(updated_folder.name.startswith('update-codex-'))
+  self.assertTrue((updated_folder/'engine-update.json').is_file())
+
   # Once repaired, the next check sees no update available.
   with patch.object(e,'module',return_value=self.provision),patch.object(e.w,'http_json',side_effect=fake_http_json),patch.object(e.urllib.request,'urlopen',side_effect=fake_urlopen),patch.object(self.p,'stage') as stage:
    self.assertFalse(self.p.plan()['available'])
    stage.assert_not_called()
-  # If a remaining file is tampered with while node is missing, do not trigger silent repair.
+
+  # Removing only Node from the real update-codex-* layout (with valid engine-update.json) repairs cleanly.
+  (updated_folder/('node/bin/node'+self.suffix)).unlink()
+  with patch.object(e,'module',return_value=self.provision),patch.object(e.w,'http_json',side_effect=fake_http_json),patch.object(e.urllib.request,'urlopen',side_effect=fake_urlopen),patch.object(self.p,'stage',side_effect=self._stage_release):
+   plan2=self.p.plan()
+  self.assertTrue(plan2['available'])
+  self.assertEqual(plan2['version'],self.bundle)
+  plan_file2=self.root/'plan-repair-2.json';e.w.write(plan_file2,{'id':'12345678-1234-1234-1234-123456789014','plan':plan2})
+  with patch.dict(os.environ,CONSTELLATION_UPDATE_PLAN=str(plan_file2)):
+   self.assertTrue(self.p.apply()['healthy'])
+
+  # If a remaining file is tampered with or an unexpected codex/bin file exists, do not trigger silent repair.
   current_folder=self.p.current()[2]
+  self.assertTrue(current_folder.name.startswith('update-codex-'))
   (current_folder/('node/bin/node'+self.suffix)).unlink()
+  extra_bin=current_folder/'codex/bin/extra'
+  extra_bin.write_bytes(b'extra')
+  with patch.object(e,'module',return_value=self.provision),patch.object(e.w,'http_json',side_effect=fake_http_json),patch.object(e.urllib.request,'urlopen',side_effect=fake_urlopen),patch.object(self.p,'stage') as stage:
+   self.assertFalse(self.p.plan()['available'])
+   stage.assert_not_called()
+  extra_bin.unlink()
+
   (current_folder/('codex/bin/codex'+self.suffix)).write_bytes(b'tampered')
+  with patch.object(e,'module',return_value=self.provision),patch.object(e.w,'http_json',side_effect=fake_http_json),patch.object(e.urllib.request,'urlopen',side_effect=fake_urlopen),patch.object(self.p,'stage') as stage:
+   self.assertFalse(self.p.plan()['available'])
+   stage.assert_not_called()
+
+  # Missing bundle key in runtime.json fails closed cleanly instead of raising KeyError.
+  manifest=e.w.read(current_folder/'runtime.json')
+  manifest.pop('bundle',None)
+  e.w.write(current_folder/'runtime.json',manifest)
   with patch.object(e,'module',return_value=self.provision),patch.object(e.w,'http_json',side_effect=fake_http_json),patch.object(e.urllib.request,'urlopen',side_effect=fake_urlopen),patch.object(self.p,'stage') as stage:
    self.assertFalse(self.p.plan()['available'])
    stage.assert_not_called()

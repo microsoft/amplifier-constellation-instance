@@ -89,7 +89,8 @@ class Provider:
         same_major=[r['version'].removeprefix('v') for r in node_releases if r['version'].startswith('v'+nv.split('.')[0]+'.') and r.get('lts')]
         if same_major:nv=max([nv,*same_major],key=w.version)
         if any(not re.fullmatch(r'\d+\.\d+\.\d+',v) for v in (cv,av,nv)):raise ValueError('stable_engine_release_required')
-        missing_node=p.missing_node_only_runtime(old_folder,{'bundle':old['bundle']},allow_update_marker=True)
+        old_bundle=old.get('bundle') if isinstance(old,dict) else None
+        missing_node=bool(old_bundle) and p.missing_node_only_runtime(old_folder,{'bundle':old_bundle},allow_update_marker=old_folder.name.startswith('update-codex-'))
         if not missing_node and w.version(cv)<=w.version(old['codex_version']) and w.version(av)<=w.version(old['acp_version']) and w.version(nv)<=w.version(old['node_version']):return None
         if w.version(cv)<w.version(old['codex_version']) or w.version(av)<w.version(old['acp_version']):raise ValueError('engine_downgrade_refused')
         package=w.http_json('https://registry.npmjs.org/@openai%2Fcodex/'+cv+'-'+key)

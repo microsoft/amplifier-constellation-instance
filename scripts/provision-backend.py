@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import platform
+import secrets
 import shutil
 import stat
 import subprocess
@@ -185,39 +186,96 @@ def runtime_paths(folder):
     return [folder / ("node/bin/node" + suffix), folder / ("codex/bin/codex" + suffix), folder / ("codex/bin/codex-code-mode-host" + suffix), folder / "acp/dist/index.js"]
 
 
-def _unexpected_runtime_entries(runtime, allow_update_marker=False):
-    allowed_top = {"runtime.json", "node", "codex", "acp"}
-    if allow_update_marker:
-        allowed_top.add("engine-update.json")
+def _valid_update_marker(path, bundle):
+    if path.is_symlink() or not path.is_file():
+        return False
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError, UnicodeDecodeError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    if "bundle" in data and data["bundle"] != bundle:
+        return False
+    if "version" in data and data["version"] != bundle:
+        return False
+    if "engine" in data and data["engine"] != "codex":
+        return False
+    if "kind" in data and data["kind"] != "codex":
+        return False
+    return True
+
+
+def _unexpected_runtime_entries(runtime, bundle, allow_update_marker=False):
+    update_marker_allowed = allow_update_marker and runtime.name.startswith("update-codex-")
+    suffix = ".exe" if os.name == "nt" else ""
+    allowed_top_dirs = {"node", "codex", "acp"}
+    allowed_top_files = {"runtime.json"}
+    if update_marker_allowed:
+        allowed_top_files.add("engine-update.json")
+    allowed_node_dirs = {PurePosixPath("bin")}
     allowed_node_files = {PurePosixPath("LICENSE")}
+    allowed_acp_dirs = {PurePosixPath("dist")}
     allowed_acp_files = {
         PurePosixPath("dist/index.js"),
         PurePosixPath("package.json"),
         PurePosixPath("LICENSE"),
         PurePosixPath("README.md"),
     }
+    allowed_codex_bin_files = {
+        PurePosixPath("bin/codex" + suffix),
+        PurePosixPath("bin/codex-code-mode-host" + suffix),
+    }
     for entry in runtime.iterdir():
-        if entry.is_symlink() or entry.name not in allowed_top:
+        if entry.is_symlink():
+            return True
+        if entry.name in allowed_top_dirs:
+            if not entry.is_dir():
+                return True
+        elif entry.name in allowed_top_files:
+            if not entry.is_file():
+                return True
+            if entry.name == "engine-update.json" and not _valid_update_marker(entry, bundle):
+                return True
+        else:
             return True
     for root, dirs, files in os.walk(runtime, followlinks=False):
         root_path = Path(root)
-        if any((root_path / name).is_symlink() for name in dirs):
-            return True
+        for name in dirs:
+            dir_path = root_path / name
+            if dir_path.is_symlink() or not dir_path.is_dir():
+                return True
+            rel = PurePosixPath(dir_path.relative_to(runtime).as_posix())
+            if len(rel.parts) == 1:
+                continue
+            top, sub = rel.parts[0], PurePosixPath(*rel.parts[1:])
+            if (
+                (top == "node" and sub not in allowed_node_dirs)
+                or (top == "acp" and sub not in allowed_acp_dirs)
+                or (top == "codex" and len(sub.parts) >= 2 and sub.parts[0] == "bin")
+            ):
+                return True
         for name in files:
             file_path = root_path / name
             if file_path.is_symlink() or not file_path.is_file():
                 return True
             rel = PurePosixPath(file_path.relative_to(runtime).as_posix())
-            if rel == PurePosixPath("runtime.json") or (allow_update_marker and rel == PurePosixPath("engine-update.json")):
+            if rel == PurePosixPath("runtime.json") or (update_marker_allowed and rel == PurePosixPath("engine-update.json")):
                 continue
             top, sub = rel.parts[0], PurePosixPath(*rel.parts[1:])
-            if (top == "node" and sub not in allowed_node_files) or (top == "acp" and sub not in allowed_acp_files):
+            if (
+                (top == "node" and sub not in allowed_node_files)
+                or (top == "acp" and sub not in allowed_acp_files)
+                or (top == "codex" and sub.parts[0] == "bin" and sub not in allowed_codex_bin_files)
+            ):
                 return True
     return False
 
 
 def missing_node_only_runtime(runtime, lock, allow_update_marker=False):
     """Return True only when an existing bundle matches its manifest except for a missing Node binary."""
+    if not runtime.exists() and not runtime.is_symlink():
+        return False
     if runtime.is_symlink() or not runtime.is_dir():
         return False
     marker = runtime / "runtime.json"
@@ -228,7 +286,8 @@ def missing_node_only_runtime(runtime, lock, allow_update_marker=False):
     except (OSError, ValueError, UnicodeDecodeError):
         return False
     recorded = manifest.get("sha256") if isinstance(manifest, dict) else None
-    if not isinstance(recorded, dict) or manifest.get("bundle") != lock["bundle"]:
+    bundle = lock.get("bundle") if isinstance(lock, dict) else None
+    if not isinstance(bundle, str) or not bundle or not isinstance(recorded, dict) or manifest.get("bundle") != bundle:
         return False
     paths = runtime_paths(runtime)
     if set(recorded.keys()) != {str(path.relative_to(runtime)) for path in paths}:
@@ -241,7 +300,7 @@ def missing_node_only_runtime(runtime, lock, allow_update_marker=False):
             return False
         if hashlib.sha256(path.read_bytes()).hexdigest() != recorded.get(str(path.relative_to(runtime))):
             return False
-    return not _unexpected_runtime_entries(runtime, allow_update_marker=allow_update_marker)
+    return not _unexpected_runtime_entries(runtime, bundle, allow_update_marker=allow_update_marker)
 
 
 def platform_key():
@@ -330,15 +389,21 @@ def provision(home, lock, reuse_owner_account):
                     "sha256": {str(path.relative_to(build)): hashlib.sha256(path.read_bytes()).hexdigest() for path in runtime_paths(build)}})
                 write_private(build / "runtime.json", json.dumps(manifest, indent=2).encode())
                 if repair_incomplete:
-                    backup = scratch / "incomplete"
-                    os.rename(runtime, backup)
+                    backup = runtime.parent / f".{runtime.name}.backup-{os.getpid()}-{secrets.token_hex(4)}"
+                    runtime.replace(backup)
                     try:
-                        os.rename(build, runtime)
-                    except BaseException:
-                        os.rename(backup, runtime)
+                        build.replace(runtime)
+                    except BaseException as swap_error:
+                        try:
+                            backup.replace(runtime)
+                        except BaseException as restore_error:
+                            raise RuntimeError(
+                                f"Failed to swap repaired runtime into place ({swap_error}) and failed to restore previous runtime ({restore_error}); previous runtime preserved at {backup}"
+                            ) from swap_error
                         raise
+                    shutil.rmtree(backup)
                 else:
-                    os.rename(build, runtime)
+                    build.replace(runtime)
         provider = backend / "provider"
         private_dir(provider)
         for folder in (home / "workspace", backend / "config", backend / "data", backend / "cache"):
