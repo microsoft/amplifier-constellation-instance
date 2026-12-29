@@ -91,4 +91,91 @@ class EngineTests(unittest.TestCase):
    member=tarfile.TarInfo('claude');member.size=6;archive.addfile(member,io.BytesIO(b'123456'))
   with self.assertRaises(ValueError):e.w.extract(out.getvalue(),'claude',limit=5)
   self.assertEqual(e.w.extract(out.getvalue(),'claude',limit=6),b'123456')
+
+class CodexEngineTests(unittest.TestCase):
+ def setUp(self):
+  import hashlib
+  t=tempfile.TemporaryDirectory();self.addCleanup(t.cleanup);self.root=Path(t.name)
+  self.home=self.root/'agent';self.runtime=self.home/'backend/runtime'
+  self.suffix='.exe' if os.name=='nt' else ''
+  self.provision=e.module('provision_engine_test',Path(__file__).resolve().parents[2]/'scripts/provision-backend.py')
+  self.bundle='codex-0.165.0-acp-2.5.0-node-22.23.2'
+  self.old=self.runtime/self.bundle
+  self._populate_bundle(self.old,self.bundle,'0.165.0','2.5.0','22.23.2')
+  self.backend={'command':'${AGENT_HOME}/backend/runtime/'+self.bundle+'/node/bin/node'+self.suffix,'args':['${AGENT_HOME}/backend/runtime/'+self.bundle+'/acp/dist/index.js'],'env':{'CODEX_PATH':'${AGENT_HOME}/backend/runtime/'+self.bundle+'/codex/bin/codex'+self.suffix},'secret_env':{},'working_directory':'${AGENT_HOME}/workspace'}
+  e.w.write(self.home/'config.json',{'revision':3,'config':{'backend':self.backend}})
+  c=self.root/'provider.json';e.w.write(c,{'home':str(self.home),'runtime_root':str(self.runtime),'state':str(self.root/'owner'),'kind':'codex'});self.p=e.Provider(c)
+
+ def _populate_bundle(self,folder,bundle,cv,av,nv):
+  import hashlib
+  files={
+   'node/bin/node'+self.suffix:b'node-'+nv.encode(),
+   'codex/bin/codex'+self.suffix:b'codex-'+cv.encode(),
+   'codex/bin/codex-code-mode-host'+self.suffix:b'host-'+cv.encode(),
+   'acp/dist/index.js':b'acp-'+av.encode(),
+  }
+  sha={}
+  for rel,data in files.items():
+   path=folder/rel;path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(data)
+   sha[str(path.relative_to(folder))]=hashlib.sha256(data).hexdigest()
+  e.w.write(folder/'runtime.json',{'schema_version':1,'bundle':bundle,'codex_version':cv,'acp_version':av,'node_version':nv,'sha256':sha})
+
+ def _mock_upstream(self,cv,av,nv):
+  import io
+  key=self.provision.platform_key()
+  node_name='node-v'+nv+'-'+key.replace('win32','win')+('.zip' if os.name=='nt' else '.tar.gz')
+  def fake_http_json(url):
+   if url.endswith('@openai%2Fcodex/latest'):return {'version':cv}
+   if url.endswith('@agentclientprotocol%2Fcodex-acp/latest'):return {'version':av,'dist':{'tarball':'https://registry.npmjs.org/acp.tgz','integrity':'sha512-abc'}}
+   if url.endswith('index.json'):return [{'version':'v'+nv,'lts':'Jod'}]
+   if '/@openai%2Fcodex/' in url:return {'dist':{'tarball':'https://registry.npmjs.org/codex.tgz','integrity':'sha512-def'}}
+   raise AssertionError('unexpected url: '+url)
+  def fake_urlopen(url,timeout=30):
+   return io.BytesIO((('a'*64)+'  '+node_name+'\n').encode())
+  return fake_http_json,fake_urlopen
+
+ def _stage_release(self,release,destination):
+  lock=release['lock']
+  self._populate_bundle(destination,lock['bundle'],lock['codex_version'],lock['acp_version'],lock['node_version'])
+  return str(destination/'node/bin'/('node.exe' if os.name=='nt' else 'node'))
+
+ def test_codex_update_and_rollback_succeed_when_node_was_removed_before_plan(self):
+  (self.old/('node/bin/node'+self.suffix)).unlink()
+  fake_http_json,fake_urlopen=self._mock_upstream('0.165.0','2.5.0','22.24.0')
+  with patch.object(e,'module',return_value=self.provision),patch.object(e.w,'http_json',side_effect=fake_http_json),patch.object(e.urllib.request,'urlopen',side_effect=fake_urlopen),patch.object(self.p,'stage',side_effect=self._stage_release):
+   plan=self.p.plan()
+  self.assertTrue(plan['available'])
+  self.assertEqual(plan['version'],'codex-0.165.0-acp-2.5.0-node-22.24.0')
+  plan_file=self.root/'plan.json';e.w.write(plan_file,{'id':'12345678-1234-1234-1234-123456789012','plan':plan})
+  with patch.dict(os.environ,CONSTELLATION_UPDATE_PLAN=str(plan_file)):
+   self.assertTrue(self.p.apply()['healthy'])
+   self.assertTrue((Path(plan['candidate'])/('node/bin/node'+self.suffix)).is_file())
+   self.assertEqual(self.p.status()['version'],'codex-0.165.0-acp-2.5.0-node-22.24.0')
+   self.assertTrue(self.p.rollback()['healthy'])
+   self.assertEqual(e.w.read(self.home/'config.json')['config']['backend'],self.backend)
+
+ def test_codex_same_version_repairs_missing_node_only_and_refuses_tampered_bundle(self):
+  (self.old/('node/bin/node'+self.suffix)).unlink()
+  # Simulate an already-updated folder containing engine-update.json on the latest version.
+  e.w.write(self.old/'engine-update.json',{'kind':'codex','version':self.bundle})
+  fake_http_json,fake_urlopen=self._mock_upstream('0.165.0','2.5.0','22.23.2')
+  with patch.object(e,'module',return_value=self.provision),patch.object(e.w,'http_json',side_effect=fake_http_json),patch.object(e.urllib.request,'urlopen',side_effect=fake_urlopen),patch.object(self.p,'stage',side_effect=self._stage_release):
+   plan=self.p.plan()
+  self.assertTrue(plan['available'])
+  self.assertEqual(plan['version'],self.bundle)
+  plan_file=self.root/'plan-repair.json';e.w.write(plan_file,{'id':'12345678-1234-1234-1234-123456789013','plan':plan})
+  with patch.dict(os.environ,CONSTELLATION_UPDATE_PLAN=str(plan_file)):
+   self.assertTrue(self.p.apply()['healthy'])
+  # Once repaired, the next check sees no update available.
+  with patch.object(e,'module',return_value=self.provision),patch.object(e.w,'http_json',side_effect=fake_http_json),patch.object(e.urllib.request,'urlopen',side_effect=fake_urlopen),patch.object(self.p,'stage') as stage:
+   self.assertFalse(self.p.plan()['available'])
+   stage.assert_not_called()
+  # If a remaining file is tampered with while node is missing, do not trigger silent repair.
+  current_folder=self.p.current()[2]
+  (current_folder/('node/bin/node'+self.suffix)).unlink()
+  (current_folder/('codex/bin/codex'+self.suffix)).write_bytes(b'tampered')
+  with patch.object(e,'module',return_value=self.provision),patch.object(e.w,'http_json',side_effect=fake_http_json),patch.object(e.urllib.request,'urlopen',side_effect=fake_urlopen),patch.object(self.p,'stage') as stage:
+   self.assertFalse(self.p.plan()['available'])
+   stage.assert_not_called()
+
 if __name__=='__main__':unittest.main()

@@ -137,12 +137,152 @@ class ProvisioningTests(unittest.TestCase):
 
     def test_pins_approve_only_expected_publishers_and_platforms(self):
         lock = json.loads((ROOT / "scripts/backend-lock.json").read_text())
+        self.assertEqual(lock["node_version"], "22.24.0")
+        self.assertEqual(lock["bundle"], f"codex-{lock['codex_version']}-acp-{lock['acp_version']}-node-22.24.0")
         self.assertEqual(set(lock["platforms"]), {"linux-arm64", "linux-x64", "darwin-arm64", "darwin-x64", "win32-arm64", "win32-x64"})
+        for platform_key, platform_entry in lock["platforms"].items():
+            node = platform_entry["node"]
+            self.assertIn("/v22.24.0/node-v22.24.0-", node["url"], platform_key)
+            self.assertTrue(node["integrity"].startswith("sha256-"), platform_key)
+            self.assertEqual(len(node["integrity"].split("-", 1)[1]), 64, platform_key)
         for package in [lock["acp"]] + [platform[name] for platform in lock["platforms"].values() for name in ("codex", "node")]:
             self.assertTrue(package["url"].startswith(("https://nodejs.org/", "https://registry.npmjs.org/")))
             algorithm, checksum = package["integrity"].split("-", 1)
             decoded = bytes.fromhex(checksum) if algorithm == "sha256" else base64.b64decode(checksum)
             self.assertEqual(len(decoded), hashlib.new(algorithm).digest_size)
+
+    def _build_fixture_archives(self, root, lock, key):
+        archives = {}
+        node_prefix = "node-v" + lock["node_version"] + "-" + key.replace("win32", "win") + "/"
+        if os.name == "nt":
+            node_archive = root / "node.zip"
+            with zipfile.ZipFile(node_archive, "w") as source:
+                source.writestr(node_prefix + "node.exe", b"node-fixture-binary")
+                source.writestr(node_prefix + "LICENSE", b"node-license")
+            archives[lock["platforms"][key]["node"]["url"]] = node_archive
+        else:
+            node_archive = root / "node.tgz"
+            with tarfile.open(node_archive, "w:gz") as target:
+                for rel, data, mode in ((node_prefix + "bin/node", b"node-fixture-binary", 0o755), (node_prefix + "LICENSE", b"node-license", 0o644)):
+                    entry = tarfile.TarInfo(rel)
+                    entry.size = len(data)
+                    entry.mode = mode
+                    target.addfile(entry, io.BytesIO(data))
+            archives[lock["platforms"][key]["node"]["url"]] = node_archive
+
+        codex_prefix = "package/vendor/" + lock["platforms"][key]["target"] + "/"
+        suffix = ".exe" if os.name == "nt" else ""
+        codex_archive = root / "codex.tgz"
+        with tarfile.open(codex_archive, "w:gz") as target:
+            for rel, data, mode in (
+                (codex_prefix + "bin/codex" + suffix, b"codex-fixture-binary", 0o755),
+                (codex_prefix + "bin/codex-code-mode-host" + suffix, b"host-fixture-binary", 0o755),
+            ):
+                entry = tarfile.TarInfo(rel)
+                entry.size = len(data)
+                entry.mode = mode
+                target.addfile(entry, io.BytesIO(data))
+        archives[lock["platforms"][key]["codex"]["url"]] = codex_archive
+
+        acp_archive = root / "acp.tgz"
+        with tarfile.open(acp_archive, "w:gz") as target:
+            for rel, data in (
+                ("package/dist/index.js", b"console.log('acp');"),
+                ("package/package.json", b"{}"),
+                ("package/LICENSE", b"license"),
+                ("package/README.md", b"# acp"),
+            ):
+                entry = tarfile.TarInfo(rel)
+                entry.size = len(data)
+                entry.mode = 0o644
+                target.addfile(entry, io.BytesIO(data))
+        archives[lock["acp"]["url"]] = acp_archive
+        return archives
+
+    def _run_provision_with_fixtures(self, home, lock, archives):
+        def fake_download(item, destination):
+            destination.write_bytes(archives[item["url"]].read_bytes())
+
+        def fake_run(argv, **kwargs):
+            executable = Path(argv[0]).name.lower()
+            stdout = ("v" + lock["node_version"]) if executable.startswith("node") else ("codex-cli " + lock["codex_version"])
+            return mock.Mock(stdout=stdout + "\n", returncode=0)
+
+        with mock.patch.object(provision, "download", side_effect=fake_download), \
+                mock.patch.object(provision.subprocess, "run", side_effect=fake_run):
+            return provision.provision(home, lock, False)
+
+    def test_reinstall_repairs_missing_node_only_and_fails_closed_on_tampering(self):
+        lock = json.loads((ROOT / "scripts/backend-lock.json").read_text())
+        key = provision.platform_key()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            home = root / "instance"
+            home.mkdir()
+            (home / "config.json").write_text("{}")
+            archives = self._build_fixture_archives(root, lock, key)
+
+            first = self._run_provision_with_fixtures(home, lock, archives)
+            self.assertTrue(first["installed"])
+            second = self._run_provision_with_fixtures(home, lock, archives)
+            self.assertFalse(second["installed"])
+
+            runtime = home / "backend/runtime" / lock["bundle"]
+            node_path, codex_path, _, _ = provision.runtime_paths(runtime)
+
+            # Removing only the bundled Node executable allows a clean verified reinstall.
+            node_path.unlink()
+            self.assertTrue(provision.missing_node_only_runtime(runtime, lock))
+
+            # If download fails mid-repair, the incomplete directory stays untouched.
+            with mock.patch.object(provision, "download", side_effect=OSError("offline")):
+                with self.assertRaises(OSError):
+                    provision.provision(home, lock, False)
+            self.assertTrue(runtime.is_dir())
+            self.assertFalse(node_path.exists())
+
+            repaired = self._run_provision_with_fixtures(home, lock, archives)
+            self.assertTrue(repaired["installed"])
+            self.assertEqual(node_path.read_bytes(), b"node-fixture-binary")
+            self.assertEqual([p.name for p in runtime.parent.iterdir()], [lock["bundle"]])
+
+            # A tampered remaining file still fails closed (no download attempted).
+            node_path.unlink()
+            codex_path.write_bytes(b"tampered-codex")
+            self.assertFalse(provision.missing_node_only_runtime(runtime, lock))
+            with mock.patch.object(provision, "download") as download_mock:
+                with self.assertRaisesRegex(ValueError, "incomplete or modified"):
+                    provision.provision(home, lock, False)
+                download_mock.assert_not_called()
+
+            # Restore codex and verify an unexpected file also fails closed.
+            codex_path.write_bytes(b"codex-fixture-binary")
+            self.assertTrue(provision.missing_node_only_runtime(runtime, lock))
+            extra = runtime / "unexpected.txt"
+            extra.write_text("extra")
+            self.assertFalse(provision.missing_node_only_runtime(runtime, lock))
+            with mock.patch.object(provision, "download") as download_mock:
+                with self.assertRaisesRegex(ValueError, "incomplete or modified"):
+                    provision.provision(home, lock, False)
+                download_mock.assert_not_called()
+            extra.unlink()
+
+            # An unexpected file under node/ or acp/ also fails closed.
+            extra_node = runtime / "node/bin/extra"
+            extra_node.write_text("extra")
+            self.assertFalse(provision.missing_node_only_runtime(runtime, lock))
+            extra_node.unlink()
+
+            extra_acp = runtime / "acp/extra.js"
+            extra_acp.write_text("extra")
+            self.assertFalse(provision.missing_node_only_runtime(runtime, lock))
+            extra_acp.unlink()
+
+            if os.name != "nt":
+                link = runtime / "codex/bin/link"
+                link.symlink_to(codex_path)
+                self.assertFalse(provision.missing_node_only_runtime(runtime, lock))
+                link.unlink()
 
     def test_windows_zip_extraction_and_platform_detection(self):
         with tempfile.TemporaryDirectory() as temporary:

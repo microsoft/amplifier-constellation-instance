@@ -185,6 +185,65 @@ def runtime_paths(folder):
     return [folder / ("node/bin/node" + suffix), folder / ("codex/bin/codex" + suffix), folder / ("codex/bin/codex-code-mode-host" + suffix), folder / "acp/dist/index.js"]
 
 
+def _unexpected_runtime_entries(runtime, allow_update_marker=False):
+    allowed_top = {"runtime.json", "node", "codex", "acp"}
+    if allow_update_marker:
+        allowed_top.add("engine-update.json")
+    allowed_node_files = {PurePosixPath("LICENSE")}
+    allowed_acp_files = {
+        PurePosixPath("dist/index.js"),
+        PurePosixPath("package.json"),
+        PurePosixPath("LICENSE"),
+        PurePosixPath("README.md"),
+    }
+    for entry in runtime.iterdir():
+        if entry.is_symlink() or entry.name not in allowed_top:
+            return True
+    for root, dirs, files in os.walk(runtime, followlinks=False):
+        root_path = Path(root)
+        if any((root_path / name).is_symlink() for name in dirs):
+            return True
+        for name in files:
+            file_path = root_path / name
+            if file_path.is_symlink() or not file_path.is_file():
+                return True
+            rel = PurePosixPath(file_path.relative_to(runtime).as_posix())
+            if rel == PurePosixPath("runtime.json") or (allow_update_marker and rel == PurePosixPath("engine-update.json")):
+                continue
+            top, sub = rel.parts[0], PurePosixPath(*rel.parts[1:])
+            if (top == "node" and sub not in allowed_node_files) or (top == "acp" and sub not in allowed_acp_files):
+                return True
+    return False
+
+
+def missing_node_only_runtime(runtime, lock, allow_update_marker=False):
+    """Return True only when an existing bundle matches its manifest except for a missing Node binary."""
+    if runtime.is_symlink() or not runtime.is_dir():
+        return False
+    marker = runtime / "runtime.json"
+    if marker.is_symlink() or not marker.is_file():
+        return False
+    try:
+        manifest = json.loads(marker.read_text())
+    except (OSError, ValueError, UnicodeDecodeError):
+        return False
+    recorded = manifest.get("sha256") if isinstance(manifest, dict) else None
+    if not isinstance(recorded, dict) or manifest.get("bundle") != lock["bundle"]:
+        return False
+    paths = runtime_paths(runtime)
+    if set(recorded.keys()) != {str(path.relative_to(runtime)) for path in paths}:
+        return False
+    node_path, *other_paths = paths
+    if node_path.exists() or node_path.is_symlink():
+        return False
+    for path in other_paths:
+        if path.is_symlink() or not path.is_file():
+            return False
+        if hashlib.sha256(path.read_bytes()).hexdigest() != recorded.get(str(path.relative_to(runtime))):
+            return False
+    return not _unexpected_runtime_entries(runtime, allow_update_marker=allow_update_marker)
+
+
 def platform_key():
     machine = {"aarch64": "arm64", "arm64": "arm64", "x86_64": "x64", "amd64": "x64"}.get(platform.machine().lower())
     system = {"Linux": "linux", "Darwin": "darwin", "Windows": "win32"}.get(platform.system())
@@ -222,14 +281,21 @@ def provision(home, lock, reuse_owner_account):
         private_dir(runtime.parent)
         marker = runtime / "runtime.json"
         complete = False
-        if marker.is_file():
-            manifest = json.loads(marker.read_text())
-            complete = manifest.get("bundle") == lock["bundle"] and all(x.is_file() for x in runtime_paths(runtime))
-            # Detect accidental modification before deciding an install is a no-op.
-            complete = complete and all(hashlib.sha256(path.read_bytes()).hexdigest() == manifest.get("sha256", {}).get(str(path.relative_to(runtime))) for path in runtime_paths(runtime))
+        if marker.is_file() and not marker.is_symlink():
+            try:
+                manifest = json.loads(marker.read_text())
+            except (OSError, ValueError, UnicodeDecodeError):
+                manifest = None
+            if isinstance(manifest, dict):
+                complete = manifest.get("bundle") == lock["bundle"] and all(x.is_file() and not x.is_symlink() for x in runtime_paths(runtime))
+                # Detect accidental modification before deciding an install is a no-op.
+                complete = complete and all(hashlib.sha256(path.read_bytes()).hexdigest() == manifest.get("sha256", {}).get(str(path.relative_to(runtime))) for path in runtime_paths(runtime))
         if not complete:
-            if runtime.exists():
-                raise ValueError("The existing runtime is incomplete or modified; preserve it and reinstall into a new instance, or restore the pinned files")
+            repair_incomplete = False
+            if runtime.exists() or runtime.is_symlink():
+                if not missing_node_only_runtime(runtime, lock):
+                    raise ValueError("The existing runtime is incomplete or modified; preserve it and reinstall into a new instance, or restore the pinned files")
+                repair_incomplete = True
             with tempfile.TemporaryDirectory(prefix=".provision-", dir=runtime.parent) as scratch:
                 scratch = Path(scratch)
                 build = scratch / "build"
@@ -263,7 +329,16 @@ def provision(home, lock, reuse_owner_account):
                 manifest.update({"installed_at": int(time.time() * 1000), "platform": key,
                     "sha256": {str(path.relative_to(build)): hashlib.sha256(path.read_bytes()).hexdigest() for path in runtime_paths(build)}})
                 write_private(build / "runtime.json", json.dumps(manifest, indent=2).encode())
-                os.rename(build, runtime)
+                if repair_incomplete:
+                    backup = scratch / "incomplete"
+                    os.rename(runtime, backup)
+                    try:
+                        os.rename(build, runtime)
+                    except BaseException:
+                        os.rename(backup, runtime)
+                        raise
+                else:
+                    os.rename(build, runtime)
         provider = backend / "provider"
         private_dir(provider)
         for folder in (home / "workspace", backend / "config", backend / "data", backend / "cache"):
