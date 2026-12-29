@@ -837,12 +837,15 @@ async fn relay_waits_for_required_loopback_sidecar_and_aborts_immediately_on_rev
     let mut c = f.connect(headers);
     c.init().await;
 
-    // 1. session/new rides cleanly through a delayed (~250ms) loopback sidecar bind.
+    // 1. session/new rides cleanly through a delayed (~250ms) loopback sidecar bind,
+    //    and a positive-control authorized prompt is forwarded and recorded by the backend.
     let rebind = tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(250)).await;
         let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
-        let _ = tokio::time::timeout(Duration::from_secs(3), listener.accept()).await;
-        // Drop listener after session/new probe so the subsequent prompt waits on a down sidecar.
+        // Accept session/new probe and the positive-control session/prompt probe, then stop.
+        for _ in 0..2 {
+            let _ = tokio::time::timeout(Duration::from_secs(3), listener.accept()).await;
+        }
         drop(listener);
     });
 
@@ -856,14 +859,36 @@ async fn relay_waits_for_required_loopback_sidecar_and_aborts_immediately_on_rev
         started.elapsed() >= Duration::from_millis(200),
         "session/new should have waited for sidecar rebind"
     );
+    let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+
+    let allowed = c
+        .request(
+            "session/prompt",
+            json!({
+                "sessionId": sid,
+                "prompt": [{"type": "text", "text": "authorized-control-prompt"}]
+            }),
+        )
+        .await;
+    assert!(
+        allowed.get("error").is_none(),
+        "unexpected error on control prompt: {allowed}"
+    );
     tokio::time::timeout(Duration::from_secs(3), rebind)
         .await
         .unwrap()
         .unwrap();
-    let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+
+    let prompt_log_path = f.dir.path().join("fixture/prompts.jsonl");
+    let control_log = std::fs::read_to_string(&prompt_log_path)
+        .expect("fixture must record forwarded session/prompt requests");
+    assert!(
+        control_log.contains("authorized-control-prompt"),
+        "positive control prompt must be recorded in prompts.jsonl"
+    );
 
     // 2. With the sidecar down again, send session/prompt and revoke the ACP token 150ms into the wait.
-    //    The relay must close promptly and NEVER forward the prompt to the backend.
+    //    The relay must close promptly and NEVER forward the revoked prompt to the backend.
     let prompt_id = c.next + 1;
     c.next = prompt_id;
     c.tx.send(json!({
@@ -893,11 +918,12 @@ async fn relay_waits_for_required_loopback_sidecar_and_aborts_immediately_on_rev
         "relay should abort promptly upon revocation during sidecar wait"
     );
 
-    // Confirm the backend never received the revoked prompt frame.
-    let log =
-        std::fs::read_to_string(f.dir.path().join("fixture/backend.jsonl")).unwrap_or_default();
+    // Confirm the backend recorded the control prompt and NEVER received the revoked prompt.
+    let final_log = std::fs::read_to_string(&prompt_log_path)
+        .expect("prompts.jsonl must exist after control prompt");
+    assert!(final_log.contains("authorized-control-prompt"));
     assert!(
-        !log.contains("revoked-mid-wait-canary"),
+        !final_log.contains("revoked-mid-wait-canary"),
         "revoked prompt must not be forwarded to backend during sidecar wait"
     );
 }
