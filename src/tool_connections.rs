@@ -15,7 +15,7 @@ use std::{
 use tokio::time::Instant;
 
 pub const SCOPE: &str = "tools:use";
-pub const DEFAULT_LOOPBACK_READY_BUDGET: Duration = Duration::from_secs(6);
+pub const DEFAULT_LOOPBACK_READY_BUDGET: Duration = Duration::from_secs(10);
 const MAX_SERVERS: usize = 8;
 const MAX_HEADER_BYTES: usize = 32 * 1024;
 const PROBE_CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
