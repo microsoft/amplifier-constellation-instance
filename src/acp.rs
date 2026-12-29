@@ -596,7 +596,28 @@ async fn relay_connection(
                             })();
                             match admission {
                                 Ok((id, guard, authority, attachment)) => {
-                                    if let Some(guard) = guard { tool_guard = Some(guard); }
+                                    if let Some(guard) = guard {
+                                        match guard
+                                            .wait_for_required_ready(
+                                                &state,
+                                                auth_headers.as_ref(),
+                                                tool_connections::DEFAULT_LOOPBACK_READY_BUDGET,
+                                                &mut stop,
+                                            )
+                                            .await
+                                        {
+                                            tool_connections::ReadyWaitOutcome::Ready => {}
+                                            tool_connections::ReadyWaitOutcome::Stopped => {
+                                                ending_reason = "runtime_stopped";
+                                                bail!("Agent runtime stopped");
+                                            }
+                                            tool_connections::ReadyWaitOutcome::Revoked => {
+                                                ending_reason = "tool_authorization_changed";
+                                                bail!("Tool connection authorization changed; reconnect");
+                                            }
+                                        }
+                                        tool_guard = Some(guard);
+                                    }
                                     pending_tools.insert(id,(authority,attachment));
                                 }
                                 Err(error) => {
@@ -700,6 +721,29 @@ async fn relay_connection(
                             pending.insert(key, request);
                         }
                         observe(&state, &connection_id, "client_to_agent", &method, &value)?;
+                    }
+                    if value["method"] == "session/prompt"
+                        && let Some(guard) = tool_guard.as_ref()
+                    {
+                        match guard
+                            .wait_for_required_ready(
+                                &state,
+                                auth_headers.as_ref(),
+                                tool_connections::DEFAULT_LOOPBACK_READY_BUDGET,
+                                &mut stop,
+                            )
+                            .await
+                        {
+                            tool_connections::ReadyWaitOutcome::Ready => {}
+                            tool_connections::ReadyWaitOutcome::Stopped => {
+                                ending_reason = "runtime_stopped";
+                                bail!("Agent runtime stopped");
+                            }
+                            tool_connections::ReadyWaitOutcome::Revoked => {
+                                ending_reason = "tool_authorization_changed";
+                                bail!("Tool connection authorization changed; reconnect");
+                            }
+                        }
                     }
                     if tool_guard.as_ref().is_some_and(|guard| guard.check(&state, auth_headers.as_ref()).is_err()) { ending_reason = "tool_authorization_changed"; bail!("Tool connection authorization changed; reconnect"); }
                     if value["method"].as_str().is_some_and(is_turn_input) && let Some(metadata)=value["params"]["_meta"].as_object_mut().and_then(|m|m.remove(crate::attention::META)) {

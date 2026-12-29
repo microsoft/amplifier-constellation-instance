@@ -4,8 +4,8 @@ Open **Updates** in the instance dashboard to check, update, or change preferenc
 The overview includes an Updates card. The same controls are available through
 `agent-instance --home <home> updates` and the versioned management API.
 
-Checks run hourly by default; choose manual, every 15 minutes, hourly, every six
-hours, or daily. Checking does not install anything. Installation defaults to
+Checks run every 30 minutes by default; choose manual, every 15 minutes, every 30
+minutes, hourly, every six hours, or daily. Checking does not install anything. Installation defaults to
 **When requested**; automatic updates wait for idle work, optionally within a UTC
 maintenance window. Stable releases are the default channel. Development selects
 the latest successful main-branch CI build, and needs the host owner's GitHub CLI

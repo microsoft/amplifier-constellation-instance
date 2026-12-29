@@ -726,3 +726,204 @@ fn token_discovery_keeps_legacy_scopes_closed_and_requires_the_exact_named_pair(
         ])
     );
 }
+
+#[tokio::test]
+async fn required_loopback_wait_rides_through_brief_sidecar_restart() {
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = probe.local_addr().unwrap();
+    drop(probe);
+
+    let rebind = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(3), listener.accept()).await;
+    });
+
+    let connections = vec![Connection {
+        name: "workiq".into(),
+        url: format!("http://{addr}/mcp"),
+        header_secrets: BTreeMap::new(),
+        optional: false,
+    }];
+    let started = tokio::time::Instant::now();
+    agent_instance::tool_connections::wait_for_required_loopback_ready(
+        &connections,
+        std::time::Duration::from_secs(3),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= std::time::Duration::from_millis(200),
+        "expected wait until sidecar rebound (elapsed={elapsed:?})"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "expected prompt resume once sidecar rebound (elapsed={elapsed:?})"
+    );
+    tokio::time::timeout(Duration::from_secs(3), rebind)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn optional_dns_non_loopback_and_dead_waits_stay_bounded() {
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = probe.local_addr().unwrap();
+    drop(probe);
+
+    // Optional, DNS-named, and non-loopback endpoints are skipped immediately without waiting.
+    let skipped = vec![
+        Connection {
+            name: "opt".into(),
+            url: format!("http://{addr}/mcp"),
+            header_secrets: BTreeMap::new(),
+            optional: true,
+        },
+        Connection {
+            name: "dns".into(),
+            url: "https://tools.example/mcp".into(),
+            header_secrets: BTreeMap::new(),
+            optional: false,
+        },
+        Connection {
+            name: "remote-ip".into(),
+            url: "https://192.0.2.1:9999/mcp".into(),
+            header_secrets: BTreeMap::new(),
+            optional: false,
+        },
+    ];
+    let started = tokio::time::Instant::now();
+    agent_instance::tool_connections::wait_for_required_loopback_ready(
+        &skipped,
+        std::time::Duration::from_secs(3),
+    )
+    .await;
+    assert!(started.elapsed() < std::time::Duration::from_millis(100));
+
+    // Dead required loopback sidecar respects the caller's budget and does not hang.
+    let required = vec![Connection {
+        name: "req".into(),
+        url: format!("http://{addr}/mcp"),
+        header_secrets: BTreeMap::new(),
+        optional: false,
+    }];
+    let started = tokio::time::Instant::now();
+    agent_instance::tool_connections::wait_for_required_loopback_ready(
+        &required,
+        std::time::Duration::from_millis(350),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert!(elapsed >= std::time::Duration::from_millis(250));
+    assert!(elapsed < std::time::Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn relay_waits_for_required_loopback_sidecar_and_aborts_immediately_on_revocation() {
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = probe.local_addr().unwrap();
+    drop(probe);
+
+    let f = Fixture::new();
+    f.state.config.write().unwrap().config.tool_connections = vec![Connection {
+        name: "local-workiq".into(),
+        url: format!("http://{addr}/mcp"),
+        header_secrets: BTreeMap::from([("Authorization".into(), "project-auth".into())]),
+        optional: false,
+    }];
+
+    let (headers, token_id) = f.token(&["acp", "tools:use"]);
+    let mut c = f.connect(headers);
+    c.init().await;
+
+    // 1. session/new rides cleanly through a delayed (~250ms) loopback sidecar bind,
+    //    and a positive-control authorized prompt is forwarded and recorded by the backend.
+    let rebind = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+        // Accept session/new probe and the positive-control session/prompt probe, then stop.
+        for _ in 0..2 {
+            let _ = tokio::time::timeout(Duration::from_secs(3), listener.accept()).await;
+        }
+        drop(listener);
+    });
+
+    let started = tokio::time::Instant::now();
+    let created = c.request("session/new", f.params(None)).await;
+    assert!(
+        created.get("error").is_none(),
+        "unexpected error: {created}"
+    );
+    assert!(
+        started.elapsed() >= Duration::from_millis(200),
+        "session/new should have waited for sidecar rebind"
+    );
+    let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+
+    let allowed = c
+        .request(
+            "session/prompt",
+            json!({
+                "sessionId": sid,
+                "prompt": [{"type": "text", "text": "authorized-control-prompt"}]
+            }),
+        )
+        .await;
+    assert!(
+        allowed.get("error").is_none(),
+        "unexpected error on control prompt: {allowed}"
+    );
+    tokio::time::timeout(Duration::from_secs(3), rebind)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let prompt_log_path = f.dir.path().join("fixture/prompts.jsonl");
+    let control_log = std::fs::read_to_string(&prompt_log_path)
+        .expect("fixture must record forwarded session/prompt requests");
+    assert!(
+        control_log.contains("authorized-control-prompt"),
+        "positive control prompt must be recorded in prompts.jsonl"
+    );
+
+    // 2. With the sidecar down again, send session/prompt and revoke the ACP token 150ms into the wait.
+    //    The relay must close promptly and NEVER forward the revoked prompt to the backend.
+    let prompt_id = c.next + 1;
+    c.next = prompt_id;
+    c.tx.send(json!({
+        "jsonrpc": "2.0",
+        "id": prompt_id,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": sid,
+            "prompt": [{"type": "text", "text": "revoked-mid-wait-canary"}]
+        }
+    }))
+    .await
+    .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    f.state
+        .db
+        .lock()
+        .unwrap()
+        .execute("DELETE FROM tokens WHERE id=?1", [&token_id])
+        .unwrap();
+
+    let revoke_started = tokio::time::Instant::now();
+    c.revoked().await;
+    assert!(
+        revoke_started.elapsed() < Duration::from_secs(2),
+        "relay should abort promptly upon revocation during sidecar wait"
+    );
+
+    // Confirm the backend recorded the control prompt and NEVER received the revoked prompt.
+    let final_log = std::fs::read_to_string(&prompt_log_path)
+        .expect("prompts.jsonl must exist after control prompt");
+    assert!(final_log.contains("authorized-control-prompt"));
+    assert!(
+        !final_log.contains("revoked-mid-wait-canary"),
+        "revoked prompt must not be forwarded to backend during sidecar wait"
+    );
+}

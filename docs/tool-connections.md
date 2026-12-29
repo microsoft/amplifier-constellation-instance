@@ -88,6 +88,14 @@ behavior. Other ACP backends may ignore this namespaced extension.
 This option does not relax credential validation, `tools:use`, context grants, or
 revocation. The audience-authorizing continuity connection remains required.
 
+Before forwarding `session/new`, `session/load`, `session/resume`, or `session/prompt`,
+Instance briefly waits (up to six seconds total) for any required literal loopback
+HTTP/HTTPS tool endpoint to accept TCP connections, allowing direct prompts and session
+resumes to ride through a short local sidecar restart without transient connection errors.
+The wait is sub-millisecond when the endpoint is already listening, skips optional and
+non-loopback endpoints, and stops immediately if the runtime shuts down or tool
+authorization is revoked mid-wait.
+
 ## One registered server
 
 An owner can issue a dedicated ACP client credential with exactly two scopes,

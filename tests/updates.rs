@@ -47,7 +47,7 @@ async fn api(
 #[tokio::test]
 async fn global_switch_authorizes_agent_without_requester_identity() {
     let (_d, s) = fixture();
-    assert_eq!(updates::policy(&s).unwrap().check_minutes, 60);
+    assert_eq!(updates::policy(&s).unwrap().check_minutes, 30);
     assert_eq!(
         api(
             &s,
@@ -165,6 +165,16 @@ async fn operation_payloads_cannot_select_host_commands_or_sources() {
         .0,
         400
     );
+    let saved = api(
+        &s,
+        "PUT",
+        "updates/policy",
+        json!({"revision":0,"check_minutes":30,"install":"when_idle"}),
+        true,
+    )
+    .await;
+    assert_eq!(saved.0, 200);
+    assert_eq!(saved.1["check_minutes"], 30);
     let body = json!({"action":"update","request_id":uuid::Uuid::new_v4().to_string()});
     let first = api(&s, "POST", "updates", body.clone(), true).await;
     assert_eq!(first.0, 200);

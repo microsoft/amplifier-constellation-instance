@@ -26,7 +26,7 @@ impl Default for Policy {
         Self {
             revision: 0,
             agent_initiated: false,
-            check_minutes: 60,
+            check_minutes: 30,
             install: "on_request".into(),
             channel: "stable".into(),
             window_start_utc: 2,
@@ -36,7 +36,7 @@ impl Default for Policy {
 }
 impl Policy {
     pub fn validate(&self) -> ApiResult<()> {
-        if ![0, 15, 60, 360, 1440].contains(&self.check_minutes)
+        if ![0, 15, 30, 60, 360, 1440].contains(&self.check_minutes)
             || !["on_request", "when_idle", "window"].contains(&self.install.as_str())
             || !["stable", "development"].contains(&self.channel.as_str())
             || self.window_start_utc > 23
