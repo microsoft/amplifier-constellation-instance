@@ -303,6 +303,11 @@ class ProvisioningTests(unittest.TestCase):
             for bad_payload in (
                 "{not-json",
                 "[]",
+                "{}",
+                json.dumps({"kind": "codex"}),
+                json.dumps({"version": lock["bundle"]}),
+                json.dumps({"engine": "codex"}),
+                json.dumps({"bundle": lock["bundle"]}),
                 json.dumps({"bundle": "other-bundle"}),
                 json.dumps({"version": "other-bundle"}),
                 json.dumps({"engine": "claude"}),
@@ -319,6 +324,18 @@ class ProvisioningTests(unittest.TestCase):
                 self.assertFalse(provision.missing_node_only_runtime(updater_runtime, lock, allow_update_marker=True))
                 update_marker.unlink()
             updater_runtime.rename(runtime)
+
+            # Traversal errors during os.walk must fail closed rather than being ignored.
+            real_walk = os.walk
+
+            def failing_walk(top, followlinks=False, onerror=None):
+                if onerror is not None:
+                    onerror(PermissionError("unreadable directory"))
+                return iter(())
+
+            with mock.patch.object(provision.os, "walk", side_effect=failing_walk):
+                self.assertFalse(provision.missing_node_only_runtime(runtime, lock))
+            self.assertIs(os.walk, real_walk)
 
             if os.name != "nt":
                 link = runtime / "codex/bin/link"

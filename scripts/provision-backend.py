@@ -203,7 +203,9 @@ def _valid_update_marker(path, bundle):
         return False
     if "kind" in data and data["kind"] != "codex":
         return False
-    return True
+    has_kind_version = data.get("kind") == "codex" and data.get("version") == bundle
+    has_engine_bundle = data.get("engine") == "codex" and data.get("bundle") == bundle
+    return has_kind_version or has_engine_bundle
 
 
 def _unexpected_runtime_entries(runtime, bundle, allow_update_marker=False):
@@ -226,7 +228,11 @@ def _unexpected_runtime_entries(runtime, bundle, allow_update_marker=False):
         PurePosixPath("bin/codex" + suffix),
         PurePosixPath("bin/codex-code-mode-host" + suffix),
     }
-    for entry in runtime.iterdir():
+    try:
+        top_entries = list(runtime.iterdir())
+    except OSError:
+        return True
+    for entry in top_entries:
         if entry.is_symlink():
             return True
         if entry.name in allowed_top_dirs:
@@ -239,7 +245,15 @@ def _unexpected_runtime_entries(runtime, bundle, allow_update_marker=False):
                 return True
         else:
             return True
-    for root, dirs, files in os.walk(runtime, followlinks=False):
+    walk_failed = False
+
+    def _on_walk_error(_exc):
+        nonlocal walk_failed
+        walk_failed = True
+
+    for root, dirs, files in os.walk(runtime, followlinks=False, onerror=_on_walk_error):
+        if walk_failed:
+            return True
         root_path = Path(root)
         for name in dirs:
             dir_path = root_path / name
@@ -269,7 +283,7 @@ def _unexpected_runtime_entries(runtime, bundle, allow_update_marker=False):
                 or (top == "codex" and sub.parts[0] == "bin" and sub not in allowed_codex_bin_files)
             ):
                 return True
-    return False
+    return walk_failed
 
 
 def missing_node_only_runtime(runtime, lock, allow_update_marker=False):
