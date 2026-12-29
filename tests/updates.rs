@@ -165,6 +165,16 @@ async fn operation_payloads_cannot_select_host_commands_or_sources() {
         .0,
         400
     );
+    let saved = api(
+        &s,
+        "PUT",
+        "updates/policy",
+        json!({"revision":0,"check_minutes":30,"install":"when_idle"}),
+        true,
+    )
+    .await;
+    assert_eq!(saved.0, 200);
+    assert_eq!(saved.1["check_minutes"], 30);
     let body = json!({"action":"update","request_id":uuid::Uuid::new_v4().to_string()});
     let first = api(&s, "POST", "updates", body.clone(), true).await;
     assert_eq!(first.0, 200);

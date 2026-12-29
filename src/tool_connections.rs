@@ -18,8 +18,15 @@ pub const SCOPE: &str = "tools:use";
 pub const DEFAULT_LOOPBACK_READY_BUDGET: Duration = Duration::from_secs(6);
 const MAX_SERVERS: usize = 8;
 const MAX_HEADER_BYTES: usize = 32 * 1024;
-const PROBE_CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
-const RETRY_BACKOFF_MS: &[u64] = &[150, 250, 500, 750, 1000];
+const PROBE_CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
+const RETRY_BACKOFF_MS: &[u64] = &[150, 250, 250, 250];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadyWaitOutcome {
+    Ready,
+    Stopped,
+    Revoked,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -250,8 +257,73 @@ impl Guard {
         Ok(())
     }
 
-    pub async fn wait_for_required_ready(&self, budget: Duration) {
-        wait_for_required_loopback_ready(&self.connections, budget).await;
+    pub async fn wait_for_required_ready(
+        &self,
+        state: &AppState,
+        headers: Option<&HeaderMap>,
+        budget: Duration,
+        stop: &mut tokio::sync::broadcast::Receiver<()>,
+    ) -> ReadyWaitOutcome {
+        if self.check(state, headers).is_err() {
+            return ReadyWaitOutcome::Revoked;
+        }
+        let addrs = required_loopback_addrs(&self.connections);
+        if addrs.is_empty() || budget.is_zero() {
+            return ReadyWaitOutcome::Ready;
+        }
+        let deadline = Instant::now() + budget;
+        for addr in addrs {
+            let mut attempt = 0usize;
+            loop {
+                if self.check(state, headers).is_err() {
+                    return ReadyWaitOutcome::Revoked;
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    return if self.check(state, headers).is_err() {
+                        ReadyWaitOutcome::Revoked
+                    } else {
+                        ReadyWaitOutcome::Ready
+                    };
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                let probe_timeout = remaining.min(PROBE_CONNECT_TIMEOUT);
+                let connected = tokio::select! {
+                    biased;
+                    _ = stop.recv() => return ReadyWaitOutcome::Stopped,
+                    res = tokio::time::timeout(probe_timeout, tokio::net::TcpStream::connect(addr)) => {
+                        matches!(res, Ok(Ok(_)))
+                    }
+                };
+                if connected {
+                    break;
+                }
+                if self.check(state, headers).is_err() {
+                    return ReadyWaitOutcome::Revoked;
+                }
+                let delay_ms = RETRY_BACKOFF_MS[attempt.min(RETRY_BACKOFF_MS.len() - 1)];
+                attempt += 1;
+                let sleep_for = Duration::from_millis(delay_ms)
+                    .min(deadline.saturating_duration_since(Instant::now()));
+                if sleep_for.is_zero() {
+                    return if self.check(state, headers).is_err() {
+                        ReadyWaitOutcome::Revoked
+                    } else {
+                        ReadyWaitOutcome::Ready
+                    };
+                }
+                tokio::select! {
+                    biased;
+                    _ = stop.recv() => return ReadyWaitOutcome::Stopped,
+                    _ = tokio::time::sleep(sleep_for) => {}
+                }
+            }
+        }
+        if self.check(state, headers).is_err() {
+            ReadyWaitOutcome::Revoked
+        } else {
+            ReadyWaitOutcome::Ready
+        }
     }
 }
 
