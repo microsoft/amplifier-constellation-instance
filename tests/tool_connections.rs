@@ -726,3 +726,78 @@ fn token_discovery_keeps_legacy_scopes_closed_and_requires_the_exact_named_pair(
         ])
     );
 }
+
+#[tokio::test]
+async fn required_loopback_wait_rides_through_brief_sidecar_restart() {
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = probe.local_addr().unwrap();
+    drop(probe);
+
+    let rebind = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+        let _ = listener.accept().await;
+    });
+
+    let connections = vec![Connection {
+        name: "workiq".into(),
+        url: format!("http://{addr}/mcp"),
+        header_secrets: BTreeMap::new(),
+        optional: false,
+    }];
+    let started = tokio::time::Instant::now();
+    agent_instance::tool_connections::wait_for_required_loopback_ready(
+        &connections,
+        std::time::Duration::from_secs(3),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= std::time::Duration::from_millis(200),
+        "expected wait until sidecar rebound (elapsed={elapsed:?})"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "expected prompt resume once sidecar rebound (elapsed={elapsed:?})"
+    );
+    rebind.await.unwrap();
+}
+
+#[tokio::test]
+async fn optional_and_dead_loopback_waits_stay_bounded() {
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = probe.local_addr().unwrap();
+    drop(probe);
+
+    // Optional sidecar is skipped immediately without waiting.
+    let optional = vec![Connection {
+        name: "opt".into(),
+        url: format!("http://{addr}/mcp"),
+        header_secrets: BTreeMap::new(),
+        optional: true,
+    }];
+    let started = tokio::time::Instant::now();
+    agent_instance::tool_connections::wait_for_required_loopback_ready(
+        &optional,
+        std::time::Duration::from_secs(3),
+    )
+    .await;
+    assert!(started.elapsed() < std::time::Duration::from_millis(100));
+
+    // Dead required sidecar respects the caller's budget and does not hang.
+    let required = vec![Connection {
+        name: "req".into(),
+        url: format!("http://{addr}/mcp"),
+        header_secrets: BTreeMap::new(),
+        optional: false,
+    }];
+    let started = tokio::time::Instant::now();
+    agent_instance::tool_connections::wait_for_required_loopback_ready(
+        &required,
+        std::time::Duration::from_millis(350),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert!(elapsed >= std::time::Duration::from_millis(250));
+    assert!(elapsed < std::time::Duration::from_secs(2));
+}

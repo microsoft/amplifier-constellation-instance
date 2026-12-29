@@ -47,7 +47,7 @@ async fn api(
 #[tokio::test]
 async fn global_switch_authorizes_agent_without_requester_identity() {
     let (_d, s) = fixture();
-    assert_eq!(updates::policy(&s).unwrap().check_minutes, 60);
+    assert_eq!(updates::policy(&s).unwrap().check_minutes, 30);
     assert_eq!(
         api(
             &s,

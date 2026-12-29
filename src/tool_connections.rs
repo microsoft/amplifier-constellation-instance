@@ -8,12 +8,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    net::{IpAddr, SocketAddr},
     sync::Arc,
+    time::Duration,
 };
+use tokio::time::Instant;
 
 pub const SCOPE: &str = "tools:use";
+pub const DEFAULT_LOOPBACK_READY_BUDGET: Duration = Duration::from_secs(6);
 const MAX_SERVERS: usize = 8;
 const MAX_HEADER_BYTES: usize = 32 * 1024;
+const PROBE_CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
+const RETRY_BACKOFF_MS: &[u64] = &[150, 250, 500, 750, 1000];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -243,6 +249,10 @@ impl Guard {
         }
         Ok(())
     }
+
+    pub async fn wait_for_required_ready(&self, budget: Duration) {
+        wait_for_required_loopback_ready(&self.connections, budget).await;
+    }
 }
 
 /// Prepare after continuity so the total budget includes every descriptor.
@@ -318,4 +328,61 @@ pub fn prepare(
         connections,
         secret_digests,
     }))
+}
+
+fn required_loopback_addrs(connections: &[Connection]) -> Vec<SocketAddr> {
+    connections
+        .iter()
+        .filter(|connection| !connection.optional)
+        .filter_map(|connection| {
+            let url = reqwest::Url::parse(&connection.url).ok()?;
+            let ip = url
+                .host_str()?
+                .trim_matches(['[', ']'])
+                .parse::<IpAddr>()
+                .ok()?;
+            if !ip.is_loopback() {
+                return None;
+            }
+            let port = url.port_or_known_default()?;
+            Some(SocketAddr::new(ip, port))
+        })
+        .collect()
+}
+
+/// Briefly wait for required loopback MCP sidecars to accept TCP connections so
+/// direct prompts and session resumes ride cleanly through a 1–2s sidecar restart.
+/// When sidecars are already listening this completes in sub-millisecond time; if a
+/// sidecar stays down past `budget`, returns so the backend surfaces the real error.
+pub async fn wait_for_required_loopback_ready(connections: &[Connection], budget: Duration) {
+    let addrs = required_loopback_addrs(connections);
+    if addrs.is_empty() || budget.is_zero() {
+        return;
+    }
+    let deadline = Instant::now() + budget;
+    for addr in addrs {
+        let mut attempt = 0usize;
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let probe_timeout = remaining.min(PROBE_CONNECT_TIMEOUT);
+            if matches!(
+                tokio::time::timeout(probe_timeout, tokio::net::TcpStream::connect(addr)).await,
+                Ok(Ok(_))
+            ) {
+                break;
+            }
+            let delay_ms = RETRY_BACKOFF_MS[attempt.min(RETRY_BACKOFF_MS.len() - 1)];
+            attempt += 1;
+            let sleep_for = Duration::from_millis(delay_ms)
+                .min(deadline.saturating_duration_since(Instant::now()));
+            if sleep_for.is_zero() {
+                return;
+            }
+            tokio::time::sleep(sleep_for).await;
+        }
+    }
 }

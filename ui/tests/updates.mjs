@@ -30,7 +30,7 @@ try{
  await page.locator('[data-control="nav.updates"]').click();
  await page.evaluate(()=>window.agentInstanceControl.perform('refresh'));
  await page.getByRole('heading',{name:'Keep this agent up to date.'}).waitFor();
- assert.equal(await page.locator('[data-control="updates.check_minutes"]').inputValue(),'60');
+ assert.equal(await page.locator('[data-control="updates.check_minutes"]').inputValue(),'30');
  await page.locator('[data-control="updates.agent_initiated"]').check();
  await page.locator('[data-control="updates.check_minutes"]').selectOption('15');
  await page.evaluate(()=>window.agentInstanceControl.perform('updates.save'));

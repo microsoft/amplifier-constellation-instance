@@ -596,7 +596,14 @@ async fn relay_connection(
                             })();
                             match admission {
                                 Ok((id, guard, authority, attachment)) => {
-                                    if let Some(guard) = guard { tool_guard = Some(guard); }
+                                    if let Some(guard) = guard {
+                                        guard
+                                            .wait_for_required_ready(
+                                                tool_connections::DEFAULT_LOOPBACK_READY_BUDGET,
+                                            )
+                                            .await;
+                                        tool_guard = Some(guard);
+                                    }
                                     pending_tools.insert(id,(authority,attachment));
                                 }
                                 Err(error) => {
@@ -702,6 +709,15 @@ async fn relay_connection(
                         observe(&state, &connection_id, "client_to_agent", &method, &value)?;
                     }
                     if tool_guard.as_ref().is_some_and(|guard| guard.check(&state, auth_headers.as_ref()).is_err()) { ending_reason = "tool_authorization_changed"; bail!("Tool connection authorization changed; reconnect"); }
+                    if value["method"] == "session/prompt"
+                        && let Some(guard) = tool_guard.as_ref()
+                    {
+                        guard
+                            .wait_for_required_ready(
+                                tool_connections::DEFAULT_LOOPBACK_READY_BUDGET,
+                            )
+                            .await;
+                    }
                     if value["method"].as_str().is_some_and(is_turn_input) && let Some(metadata)=value["params"]["_meta"].as_object_mut().and_then(|m|m.remove(crate::attention::META)) {
                         let sid=value["params"]["sessionId"].as_str().unwrap_or("");
                         match crate::attention::consume(&state,&principal,&connection_id,sid,&metadata,session_context.get(sid).map(|p|&p.binding)) {
