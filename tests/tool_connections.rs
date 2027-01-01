@@ -950,3 +950,53 @@ async fn more_than_eight_tool_connections_and_client_servers_are_supported() {
     c.close().await;
     f.no_leaks();
 }
+
+#[tokio::test]
+async fn aggregate_headers_exceeding_32kib_succeed_while_per_header_over_8kib_is_rejected() {
+    let f = Fixture::new();
+    let big_valid = "v".repeat(6000);
+    // 6 connections * 6000 bytes = 36,000 bytes > 32 KiB aggregate, each <= 8 KiB.
+    let mut conns = Vec::new();
+    for n in 0..6 {
+        let secret_name = format!("conn-secret-{n}");
+        write_private(
+            &f.dir.path().join("secrets").join(&secret_name),
+            big_valid.as_bytes(),
+        )
+        .unwrap();
+        conns.push(tool_connections::Connection {
+            name: format!("server-{n}"),
+            url: format!("https://tools-{n}.example/mcp"),
+            header_secrets: BTreeMap::from([("Authorization".into(), secret_name)]),
+            optional: false,
+        });
+    }
+    f.state.config.write().unwrap().config.tool_connections = conns;
+
+    let (headers, _) = f.token(&["acp", "tools:use"]);
+    let mut c = f.connect(headers.clone());
+    c.init().await;
+    let r = c.request("session/new", f.params(None)).await;
+    assert!(
+        r.get("error").is_none(),
+        "expected >32 KiB aggregate headers across connections to succeed, got: {r}"
+    );
+    assert_eq!(r["result"]["_meta"]["fixture"].as_array().unwrap().len(), 6);
+    c.close().await;
+
+    // A single header > 8 KiB must still be rejected.
+    write_private(
+        &f.dir.path().join("secrets/conn-secret-0"),
+        "x".repeat(8193).as_bytes(),
+    )
+    .unwrap();
+    let mut c = f.connect(headers);
+    c.init().await;
+    let err = c.request("session/new", f.params(None)).await;
+    assert!(
+        err.get("error").is_some(),
+        "expected >8 KiB single header to fail"
+    );
+    c.close().await;
+    f.no_leaks();
+}

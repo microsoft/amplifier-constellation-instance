@@ -265,7 +265,7 @@ impl Guard {
     }
 }
 
-/// Prepare after continuity so the total budget includes every descriptor.
+/// Prepare after continuity so installation descriptors are appended alongside client and continuity servers.
 pub fn prepare(
     state: &AppState,
     headers: Option<&HeaderMap>,
