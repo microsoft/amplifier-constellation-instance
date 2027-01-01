@@ -16,8 +16,6 @@ use tokio::time::Instant;
 
 pub const SCOPE: &str = "tools:use";
 pub const DEFAULT_LOOPBACK_READY_BUDGET: Duration = Duration::from_secs(10);
-const MAX_SERVERS: usize = 8;
-const MAX_HEADER_BYTES: usize = 32 * 1024;
 const PROBE_CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
 const RETRY_BACKOFF_MS: &[u64] = &[150, 250, 250, 250];
 
@@ -41,10 +39,6 @@ pub struct Connection {
 }
 
 pub fn validate(connections: &[Connection]) -> Result<()> {
-    ensure!(
-        connections.len() <= MAX_SERVERS,
-        "At most 8 tool connections are supported"
-    );
     let mut names = BTreeSet::new();
     let mut endpoints = BTreeSet::new();
     for connection in connections {
@@ -294,10 +288,6 @@ pub fn prepare(
         .get("mcpServers")
         .and_then(Value::as_array)
         .ok_or_else(|| anyhow::anyhow!("mcpServers must be an array"))?;
-    ensure!(
-        supplied.len() + connections.len() <= MAX_SERVERS,
-        "Client, continuity and installation MCP connections exceed the combined limit of 8"
-    );
     for item in supplied {
         ensure!(
             !registry
@@ -312,21 +302,18 @@ pub fn prepare(
     }
     let mut descriptors = Vec::new();
     let mut secret_digests = BTreeMap::new();
-    let mut total_bytes = 0;
     for connection in &connections {
         let mut values = Vec::new();
         for (header, reference) in &connection.header_secrets {
             let secret = state
                 .read_secret(reference)
                 .map_err(|_| anyhow::anyhow!("A tool connection credential is unavailable"))?;
-            total_bytes += header.len() + secret.len();
             ensure!(
                 !secret.is_empty()
                     && secret.len() <= 8192
-                    && total_bytes <= MAX_HEADER_BYTES
                     && HeaderValue::from_str(&secret).is_ok()
                     && !secret.contains(['\r', '\n', '\0']),
-                "A tool credential is invalid or exceeds the header budget"
+                "A tool credential is invalid or exceeds the per-header limit"
             );
             secret_digests.insert(reference.clone(), auth::digest(&secret));
             values.push(json!({"name":header,"value":secret}));

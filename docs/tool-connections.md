@@ -51,8 +51,8 @@ Without this optional file, existing local attach behavior is unchanged.
 
 On `session/new`, `session/load`, and `session/resume`, Instance adds ordinary
 ACP HTTP MCP descriptors. Client-provided servers remain available, but cannot
-replace installation-owned names or endpoints. The combined limit, including
-continuity tools, is eight servers. A session that used these tools requires the
+replace installation-owned names or endpoints. There is no fixed cap on the
+combined number of MCP servers per session. A session that used these tools requires the
 explicit scope again when resumed or addressed; an owner-context credential
 alone cannot load it.
 
@@ -65,8 +65,8 @@ been copied outside that trusted process. Already completed external actions are
 not undone.
 
 Endpoints must be HTTPS or literal loopback HTTP, with no embedded credentials,
-query, or fragment. Each connection supports eight secret-backed headers; header
-values are bounded to 8 KiB each and 32 KiB combined across connections. Transport
+query, or fragment. Each connection supports eight secret-backed headers; each
+header value is bounded to 8 KiB. Transport
 headers are controlled by the MCP client. Redirect and MCP protocol behavior
 remain the backend's responsibility, so configure the exact trusted endpoint.
 

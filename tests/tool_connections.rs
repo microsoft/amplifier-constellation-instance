@@ -289,18 +289,6 @@ async fn collisions_unsupported_backends_missing_credentials_and_budgets_fail_cl
                 .is_some()
         );
     }
-    let mut params = f.params(None);
-    params["mcpServers"] = json!(
-        (0..8)
-            .map(|n| json!({"name":format!("client-{n}"),"command":"fixture","args":[],"env":[]}))
-            .collect::<Vec<_>>()
-    );
-    assert!(
-        c.request("session/new", params)
-            .await
-            .get("error")
-            .is_some()
-    );
     std::fs::remove_file(f.dir.path().join("secrets/project-auth")).unwrap();
     assert!(
         c.request("session/new", f.params(None))
@@ -926,4 +914,39 @@ async fn relay_waits_for_required_loopback_sidecar_and_aborts_immediately_on_rev
         !final_log.contains("revoked-mid-wait-canary"),
         "revoked prompt must not be forwarded to backend during sidecar wait"
     );
+}
+
+#[tokio::test]
+async fn more_than_eight_tool_connections_and_client_servers_are_supported() {
+    let many_conns: Vec<_> = (0..12)
+        .map(|n| {
+            let mut conn = connection();
+            conn.name = format!("server-{n}");
+            conn.url = format!("https://tools-{n}.example/mcp");
+            conn
+        })
+        .collect();
+    assert!(tool_connections::validate(&many_conns).is_ok());
+
+    let f = Fixture::new();
+    let (headers, _) = f.token(&["acp", "tools:use"]);
+    let mut c = f.connect(headers);
+    c.init().await;
+    let mut params = f.params(None);
+    params["mcpServers"] = json!(
+        (0..10)
+            .map(|n| json!({"name":format!("client-{n}"),"command":"fixture","args":[],"env":[]}))
+            .collect::<Vec<_>>()
+    );
+    let r = c.request("session/new", params).await;
+    assert!(
+        r.get("error").is_none(),
+        "expected >8 combined MCP servers to succeed, got: {r}"
+    );
+    assert_eq!(
+        r["result"]["_meta"]["fixture"].as_array().unwrap().len(),
+        11
+    );
+    c.close().await;
+    f.no_leaks();
 }
